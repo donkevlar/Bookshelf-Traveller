@@ -1098,6 +1098,129 @@ async def bookshelf_get_current_chapter(item_id: str, current_time=0):
         return {}, [], False, False  # Default empty values that are unpacked correctly
 
 
+def _audio_track_url(content_url: str, bookshelf_url: str, token: str) -> str:
+    if not content_url:
+        return ""
+    if content_url.startswith("http://") or content_url.startswith("https://"):
+        url = content_url
+    else:
+        url = f"{bookshelf_url.rstrip('/')}/{content_url.lstrip('/')}"
+    if "/api/" in url and "token=" not in url:
+        separator = "&" if "?" in url else "?"
+        url = f"{url}{separator}token={token}"
+    return url
+
+
+def _build_audio_tracks(session_data: dict, library_item: dict, item_id: str, bookshelf_url: str,
+                        token: str, fallback_ino: str = "", fallback_duration: float = 0) -> list:
+    """Normalize Audiobookshelf session tracks into playback order.
+
+    The play-session response is authoritative: audioTracks carry the server
+    index, startOffset, and duration for each file. Older responses without
+    audioTracks fall back to library audioFiles sorted by their server index.
+    """
+    media = library_item.get("media", {}) if isinstance(library_item, dict) else {}
+    audio_files = media.get("audioFiles", []) or []
+    sorted_audio_files = sorted(
+        audio_files,
+        key=lambda audio_file: (
+            audio_file.get("index") is None,
+            audio_file.get("index", 0),
+        ),
+    )
+
+    def file_url(ino: str) -> str:
+        return f"{bookshelf_url.rstrip('/')}/api/items/{item_id}/file/{ino}?token={token}" if ino else ""
+
+    tracks = []
+    session_tracks = session_data.get("audioTracks") or []
+    for position, track in enumerate(session_tracks):
+        if not isinstance(track, dict):
+            continue
+        url = _audio_track_url(track.get("contentUrl", ""), bookshelf_url, token)
+        if not url and position < len(sorted_audio_files):
+            url = file_url(sorted_audio_files[position].get("ino", ""))
+        if not url:
+            continue
+        try:
+            duration = float(track.get("duration") or 0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        if duration <= 0 and position < len(sorted_audio_files):
+            try:
+                duration = float(sorted_audio_files[position].get("duration") or 0)
+            except (TypeError, ValueError):
+                duration = 0.0
+        try:
+            start_offset = float(track.get("startOffset"))
+        except (TypeError, ValueError):
+            start_offset = None
+        tracks.append({
+            "index": track.get("index", position),
+            "startOffset": start_offset,
+            "duration": duration,
+            "title": track.get("title", ""),
+            "url": url,
+        })
+
+    if not tracks and sorted_audio_files:
+        for position, audio_file in enumerate(sorted_audio_files):
+            url = file_url(audio_file.get("ino", ""))
+            if not url:
+                continue
+            try:
+                duration = float(audio_file.get("duration") or 0)
+            except (TypeError, ValueError):
+                duration = 0.0
+            tracks.append({
+                "index": audio_file.get("index", position),
+                "startOffset": None,
+                "duration": duration,
+                "title": audio_file.get("metadata", {}).get("filename", ""),
+                "url": url,
+            })
+
+    if not tracks and fallback_ino:
+        tracks.append({
+            "index": 0,
+            "startOffset": 0.0,
+            "duration": float(fallback_duration or 0),
+            "title": "",
+            "url": file_url(fallback_ino),
+        })
+
+    tracks.sort(key=lambda track: (
+        track["startOffset"] is None,
+        track["startOffset"] if track["startOffset"] is not None else 0,
+        track["index"] if isinstance(track["index"], (int, float)) else 0,
+    ))
+
+    running_offset = 0.0
+    for track in tracks:
+        if track["startOffset"] is None:
+            track["startOffset"] = running_offset
+        running_offset = max(running_offset, track["startOffset"] + track["duration"])
+    return tracks
+
+
+def select_audio_track(tracks: list, global_time: float):
+    """Return (track_position, track, track_local_offset) for a global time."""
+    if not tracks:
+        return 0, None, 0.0
+    try:
+        global_time = float(global_time or 0)
+    except (TypeError, ValueError):
+        global_time = 0.0
+    for position, track in enumerate(tracks):
+        start = float(track.get("startOffset") or 0)
+        duration = float(track.get("duration") or 0)
+        if global_time < start + duration or position == len(tracks) - 1:
+            offset = min(max(global_time - start, 0.0), duration) if duration > 0 else max(global_time - start, 0.0)
+            return position, track, offset
+    last_track = tracks[-1]
+    return len(tracks) - 1, last_track, float(last_track.get("duration") or 0)
+
+
 async def bookshelf_audio_obj(item_id: str, episode_index: int = 0):
     """
     Enhanced audio object function with proper podcast episode support
@@ -1105,8 +1228,8 @@ async def bookshelf_audio_obj(item_id: str, episode_index: int = 0):
     :param item_id: Book/Podcast item ID
     :param episode_index: Episode index for podcasts ONLY (0 = newest, 1 = second newest, etc.)
                          This parameter is IGNORED for books
-    :return: For books: (onlineURL, currentTime, session_id, title, duration, episode_id)
-             For podcasts: (onlineURL, currentTime, session_id, title, duration, episode_id, episode_info)
+    :return: For books: (audio_tracks, currentTime, session_id, title, duration, episode_id)
+             For podcasts: (audio_tracks, currentTime, session_id, title, duration, episode_id, episode_info)
     """
     bookshelfURL = os.environ.get("bookshelfURL", "")
     bookshelfToken = os.environ.get("bookshelfToken", "")
@@ -1198,58 +1321,51 @@ async def bookshelf_audio_obj(item_id: str, episode_index: int = 0):
     bookDuration = data.get("duration", None)
     episode_id = data.get('episodeId')
 
+    fallback_ino = ""
     if mediaType == "podcast":
         bookTitle = episode_info['title']
 
-        # Get audio file info from the episode
+        # Get audio file info from the episode as a fallback if the session
+        # response does not include audioTracks.
         episodes = library_item.get("media", {}).get("episodes", [])
         selected_episode = next((ep for ep in episodes if ep.get('id') == episode_id_for_session), None)
 
         if selected_episode:
             episode_audio_file = selected_episode.get('audioFile', {})
             episode_audio_track = selected_episode.get('audioTrack', {})
-
-            if episode_audio_file:
-                ino = episode_audio_file.get('ino', '')
-                logger.info(f"Using episode audioFile: ino={ino}")
-            elif episode_audio_track:
-                ino = episode_audio_track.get('ino', '')
-                logger.info(f"Using episode audioTrack: ino={ino}")
-            else:
-                logger.error(f"No audio file found in episode: {episode_info['title']}")
-                return None
+            fallback_ino = episode_audio_file.get('ino', '') or episode_audio_track.get('ino', '')
         else:
             logger.error(f"Could not find episode data for {episode_id_for_session}")
             return None
 
     else:
-        # Book
-        audiofiles = library_item.get("media", {}).get("audioFiles", [])
         mediaMetadata = data.get("mediaMetadata", {})
         bookTitle = mediaMetadata.get("title", "Unknown Title")
 
-        if not audiofiles:
-            logger.warning(f"No audio files found for item {item_id}")
-            return None
-
-        # Use the first audio file for books
-        selected_file = audiofiles[0]
-        ino = selected_file.get('ino', '')
-
-    if not ino:
-        logger.error(f"No valid audio file identifier found for {mediaType} {item_id}")
+    audio_tracks = _build_audio_tracks(
+        data,
+        library_item,
+        item_id,
+        bookshelfURL,
+        bookshelfToken,
+        fallback_ino=fallback_ino,
+        fallback_duration=bookDuration or 0,
+    )
+    if not audio_tracks:
+        logger.error(f"No playable audio tracks found for {mediaType} {item_id}")
         return None
 
-    logger.info(f"Media Type: {mediaType}, Current Time: {currentTime} Seconds")
-    onlineURL = f"{defaultAPIURL}/items/{item_id}/file/{ino}{tokenInsert}"
-    logger.info(f"Attempting to play: {onlineURL}")
+    logger.info(
+        f"Media Type: {mediaType}, Current Time: {currentTime} Seconds, "
+        f"Audio Tracks: {len(audio_tracks)}"
+    )
 
     # Podcasts return 7-tuple structure
     if mediaType == "podcast":
-        return onlineURL, currentTime, session_id, bookTitle, bookDuration, episode_id, episode_info
+        return audio_tracks, currentTime, session_id, bookTitle, bookDuration, episode_id, episode_info
     else:
         # Books returns 6-tuple structure without episode_info
-        return onlineURL, currentTime, session_id, bookTitle, bookDuration, episode_id
+        return audio_tracks, currentTime, session_id, bookTitle, bookDuration, episode_id
 
 
 async def bookshelf_session_update(session_id: str, item_id: str, current_time: float, next_time=None,

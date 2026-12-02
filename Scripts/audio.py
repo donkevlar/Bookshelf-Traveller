@@ -70,6 +70,8 @@ class AudioPlayBack(Extension):
         self.needs_restart = False
         # Audio Variables
         self.audio_source = None          # discord.PCMVolumeTransformer
+        self.audioTracks = []
+        self.currentTrackIndex = 0
         self.active_guild_id = None       # already exists, keep it
         self.context_voice_channel = None
         self.current_playback_time = 0
@@ -109,6 +111,52 @@ class AudioPlayBack(Extension):
         self.currentEpisodeTitle = ''
 
     # Tasks ---------------------------------
+
+    @staticmethod
+    def _select_audio_track(tracks, global_time):
+        return c.select_audio_track(tracks, global_time)
+
+    def _build_track_audio(self, track, global_time):
+        track_start = float(track.get('startOffset') or 0)
+        track_duration = float(track.get('duration') or 0)
+        local_offset = max(float(global_time or 0) - track_start, 0.0)
+        if track_duration > 0:
+            local_offset = min(local_offset, track_duration)
+        ffmpeg_audio = discord.FFmpegPCMAudio(
+            track['url'],
+            before_options=f"-re -ss {local_offset}",
+            options=""
+        )
+        return discord.PCMVolumeTransformer(ffmpeg_audio, volume=self.volume)
+
+    async def _advance_to_next_track(self):
+        """Start the next Audiobookshelf track after the current file ends."""
+        tracks = getattr(self, 'audioTracks', []) or []
+        next_index = (self.currentTrackIndex or 0) + 1
+        if next_index >= len(tracks):
+            return False
+
+        track = tracks[next_index]
+        track_start = float(track.get('startOffset') or 0)
+        logger.info(
+            f"Advancing to audio track {next_index + 1}/{len(tracks)} "
+            f"(server index {track.get('index')}) at {track_start}s"
+        )
+        audio = self._build_track_audio(track, track_start)
+        self.audioObj = audio
+        self.currentTrackIndex = next_index
+        self.currentTime = track_start
+        self.nextTime = track_start
+        self.stream_started = False
+
+        if self.audio_context and getattr(self.audio_context, 'voice_state', None):
+            await self.audio_context.voice_state.play(audio)
+        elif self.active_guild_id:
+            voice_adapter.play(self.active_guild_id, audio)
+        else:
+            logger.error("Cannot advance track - no active voice connection")
+            return False
+        return True
 
     async def build_session(self, item_id: str, start_time: float = None, force_restart: bool = False,
                             episode_index: int = 0):
@@ -167,12 +215,12 @@ class AudioPlayBack(Extension):
                 raise Exception("Failed to get audio object")
 
             if len(result) == 7:  # Podcast with episode info
-                audio_obj, server_current_time, session_id, book_title, book_duration, episode_id, episode_info = result
+                audio_tracks, server_current_time, session_id, book_title, book_duration, episode_id, episode_info = result
                 self.episodeInfo = episode_info
                 self.episodeId = episode_id
             else:
                 # Book
-                audio_obj, server_current_time, session_id, book_title, book_duration, episode_id = result
+                audio_tracks, server_current_time, session_id, book_title, book_duration, episode_id = result
                 self.episodeInfo = None
                 self.episodeId = None
 
@@ -204,21 +252,20 @@ class AudioPlayBack(Extension):
             # Reset stream detection for each new session
             self.stream_started = False
 
-            # Build discord.py audio object
+            # Build discord.py audio object for the track containing the
+            # global start time. FFmpeg seeks within that file only.
             preserved_vol = self.volume if hasattr(self, 'volume') and self.volume is not None else 0.5
-
-            ffmpeg_audio = discord.FFmpegPCMAudio(
-                audio_obj,
-                before_options=f"-re -ss {actual_start_time}",
-                options=""
-            )
-
-            audio = discord.PCMVolumeTransformer(
-                ffmpeg_audio,
-                volume=preserved_vol
-            )
-
             self.volume = preserved_vol
+            self.audioTracks = audio_tracks
+            track_position, selected_track, track_offset = self._select_audio_track(audio_tracks, actual_start_time)
+            if selected_track is None:
+                raise Exception("No playable audio track for start time")
+            self.currentTrackIndex = track_position
+            logger.info(
+                f"Selected audio track {track_position + 1}/{len(audio_tracks)} "
+                f"(server index {selected_track.get('index')}) at local offset {track_offset}s"
+            )
+            audio = self._build_track_audio(selected_track, actual_start_time)
 
             # Update instance variables
             self.sessionID = session_id
@@ -271,6 +318,17 @@ class AudioPlayBack(Extension):
                 logger.info("Waiting for playback to begin...")
                 return
 
+        # A multi-file book ends one FFmpeg source per Audiobookshelf track.
+        # Advance before syncing so server progress does not keep moving while
+        # Discord is silent between files.
+        vc = voice_adapter.voice_clients.get(self.active_guild_id)
+        if self.play_state == 'playing' and vc and vc.is_connected() and not vc.is_playing() and not vc.is_paused():
+            if await self._advance_to_next_track():
+                return
+            if self.bookDuration and self.currentTime < self.bookDuration - 1:
+                logger.warning("Audio source ended before the book finished; not advancing server progress")
+                return
+
         logger.debug(f"Initializing Session Sync, current refresh rate set to: {updateFrequency} seconds")
         try:
             self.current_playback_time = self.current_playback_time + updateFrequency
@@ -286,6 +344,7 @@ class AudioPlayBack(Extension):
                     episode_id=getattr(self, 'episodeId', None))
 
                 self.currentTime = updatedTime
+                self.nextTime = None
 
                 logger.info(f"Session sync successful: {updatedTime} | Duration: {duration} | "
                             f"Current Playback Time: {formatted_time} | session ID: {self.sessionID}")
@@ -552,6 +611,8 @@ class AudioPlayBack(Extension):
             # Reset audio variables
             self.volume = 0.5
             self.audioObj = None
+            self.audioTracks = []
+            self.currentTrackIndex = 0
             self.voice_state = None
 
             logger.debug("Reset all state variables")

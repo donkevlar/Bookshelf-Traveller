@@ -1,0 +1,52 @@
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'Scripts')))
+
+import bookshelfAPI
+
+
+class TestAudioTracks(unittest.TestCase):
+    def test_session_tracks_use_server_offsets_and_index_order(self):
+        session_data = {
+            'audioTracks': [
+                {'index': 2, 'startOffset': 100, 'duration': 50, 'contentUrl': '/api/items/book/file/ino2'},
+                {'index': 1, 'startOffset': 0, 'duration': 100, 'contentUrl': '/api/items/book/file/ino1'},
+            ]
+        }
+        tracks = bookshelfAPI._build_audio_tracks(
+            session_data, {}, 'book', 'https://abs.example', 'secret'
+        )
+        self.assertEqual([track['index'] for track in tracks], [1, 2])
+        self.assertEqual([track['startOffset'] for track in tracks], [0.0, 100.0])
+        self.assertTrue(tracks[0]['url'].endswith('/api/items/book/file/ino1?token=secret'))
+
+    def test_fallback_audio_files_sorted_by_server_index(self):
+        library_item = {
+            'media': {
+                'audioFiles': [
+                    {'index': 2, 'ino': 'ino2', 'duration': 40, 'metadata': {'filename': '02.mp3'}},
+                    {'index': 1, 'ino': 'ino1', 'duration': 60, 'metadata': {'filename': '01.mp3'}},
+                ]
+            }
+        }
+        tracks = bookshelfAPI._build_audio_tracks(
+            {}, library_item, 'book', 'https://abs.example', 'secret'
+        )
+        self.assertEqual([track['index'] for track in tracks], [1, 2])
+        self.assertEqual([track['startOffset'] for track in tracks], [0.0, 60.0])
+
+    def test_select_audio_track_maps_global_time_to_local_offset(self):
+        tracks = [
+            {'index': 1, 'startOffset': 0, 'duration': 100, 'url': 'one'},
+            {'index': 2, 'startOffset': 100, 'duration': 50, 'url': 'two'},
+        ]
+        position, track, offset = bookshelfAPI.select_audio_track(tracks, 125)
+        self.assertEqual(position, 1)
+        self.assertEqual(track['url'], 'two')
+        self.assertEqual(offset, 25.0)
+
+
+if __name__ == '__main__':
+    unittest.main()
