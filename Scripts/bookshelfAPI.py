@@ -2,6 +2,7 @@ import asyncio
 import csv
 import logging
 import os
+import ssl
 import sys
 import time
 import traceback
@@ -13,7 +14,7 @@ from httpx import Timeout
 import requests
 
 from dotenv import load_dotenv
-from settings import OPT_IMAGE_URL, SERVER_URL, DEFAULT_PROVIDER
+from settings import OPT_IMAGE_URL, SERVER_URL, DEFAULT_PROVIDER, BOOKSHELF_CA_FILE
 
 # Logger Config
 logger = logging.getLogger("bot")
@@ -38,6 +39,46 @@ HTTPX_TIMEOUT = Timeout(
     write=HTTPX_TIMEOUT_WRITE,
     pool=HTTPX_TIMEOUT_POOL
 )
+
+
+def _bookshelf_ca_file() -> str:
+    """Return the configured Audiobookshelf CA bundle path, if any."""
+    return (os.getenv('bookshelfCAFile') or os.getenv('BOOKSHELF_CA_FILE') or BOOKSHELF_CA_FILE or '').strip()
+
+
+def _validated_bookshelf_ca_file() -> str:
+    """Validate and return the configured CA bundle path.
+
+    Raises a clear error when bookshelfCAFile is set but unusable, instead of
+    falling back to default verification and surfacing a confusing SSL error.
+    """
+    ca_file = _bookshelf_ca_file()
+    if not ca_file:
+        return ''
+
+    if not os.path.isfile(ca_file):
+        raise FileNotFoundError(f"bookshelfCAFile does not exist or is not a file: {ca_file}")
+
+    # Load it once here so a malformed bundle fails with the CA path in the
+    # message, rather than as a generic connection failure later.
+    ssl.create_default_context().load_verify_locations(cafile=ca_file)
+    return ca_file
+
+
+def _bookshelf_requests_verify():
+    """Return the verify value for requests-based Audiobookshelf calls."""
+    ca_file = _validated_bookshelf_ca_file()
+    return ca_file or True
+
+
+def _bookshelf_httpx_verify():
+    """Return the verify value for httpx-based Audiobookshelf calls."""
+    ca_file = _validated_bookshelf_ca_file()
+    if not ca_file:
+        return True
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=ca_file)
+    return context
 
 
 def time_converter(time_sec: int) -> str:
@@ -102,7 +143,7 @@ async def bookshelf_conn(endpoint: str, Headers=None, Data=None, Token=True, GET
     if __name__ == '__main__':
         print(link)
     # Create an HTTPX client
-    async with httpx.AsyncClient(timeout=HTTPX_TIMEOUT) as client:
+    async with httpx.AsyncClient(timeout=HTTPX_TIMEOUT, verify=_bookshelf_httpx_verify()) as client:
         if GET:
             if req_headers:
                 r = await client.get(link, headers=req_headers)
@@ -140,33 +181,50 @@ def bookshelf_test_connection():
     errorCount = 0
     maxCount = int(os.getenv('MAX_CONN_ATTEMPT', 10))
 
+    if not bookshelfURL:
+        logger.error("No URL PROVIDED!")
+        sys.exit(1)
+
+    try:
+        verify = _bookshelf_requests_verify()
+    except (FileNotFoundError, OSError, ssl.SSLError) as e:
+        logger.error(f"Invalid bookshelfCAFile configuration: {e}")
+        sys.exit(1)
+
     while not connected:
 
         try:
             # Using /healthcheck to avoid domain mismatch, since this is an api endpoint in bookshelf
-            r = requests.get(f'{bookshelfURL}/healthcheck', timeout=5)
+            r = requests.get(f'{bookshelfURL}/healthcheck', timeout=5, verify=verify)
             status = r.status_code
             if status == 200:
                 connected = True
                 logger.info("Connection Established!")
                 return status
 
-        except requests.exceptions.ConnectTimeout:
+        except requests.exceptions.SSLError as e:
+            logger.error(f"SSL verification failed while testing server connection: {e}")
+            logger.error(
+                "If Audiobookshelf is behind a private/local CA, set bookshelfCAFile to the CA bundle path "
+                "inside the container/host, or point bookshelfURL at Audiobookshelf's internal HTTP address.")
+            sys.exit('SSL verification failed')
+
+        except requests.exceptions.ConnectTimeout as e:
             errorCount += 1
             if errorCount <= maxCount:
                 logger.warning(
-                    f"Attempt {errorCount}: Connection time out occured!, attempting to reconnect in 5 seconds...")
+                    f"Attempt {errorCount}: Connection time out occured ({e}), attempting to reconnect in 5 seconds...")
                 time.sleep(5)
 
             else:
                 logger.error("Max reconnect retries reached, aborting!")
                 sys.exit('Connection Timed Out')
 
-        except requests.RequestException:
+        except requests.RequestException as e:
             errorCount += 1
             if errorCount <= maxCount:
                 logger.error(
-                    f"Attempt {errorCount}: Error occured while testing server connection, attempting to reconnect in 5 seconds...")
+                    f"Attempt {errorCount}: Error occured while testing server connection ({e}), attempting to reconnect in 5 seconds...")
                 time.sleep(5)
             else:
                 logger.error("Max reconnect retries reached, aborting!")
@@ -193,9 +251,9 @@ def bookshelf_user_login(username='', password='', token=''):
     d = {"username": username, "password": str(password)}
     user_info = {}
     if token != '':
-        r = requests.post(f"{bookshelfURL}{token_endpoint}")
+        r = requests.post(f"{bookshelfURL}{token_endpoint}", verify=_bookshelf_requests_verify())
     elif username != '' and password != '':
-        r = requests.post(url=f"{url}", json=d, headers=headers)
+        r = requests.post(url=f"{url}", json=d, headers=headers, verify=_bookshelf_requests_verify())
     else:
         return print("invalid user arguments")
 
@@ -559,7 +617,7 @@ async def bookshelf_mark_book_finished(item_id: str, session_id: str, episode_id
         }
 
         # Use PATCH method for progress update
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(verify=_bookshelf_httpx_verify()) as client:
             bookshelfURL = os.environ.get("bookshelfURL")
             bookshelfToken = os.environ.get("bookshelfToken")
             api_url = f"{bookshelfURL}/api{progress_endpoint}?token={bookshelfToken}"
@@ -623,7 +681,7 @@ async def bookshelf_mark_book_unfinished(item_id: str, episode_id: str = None):
         }
 
         # Use PATCH method for progress update
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(verify=_bookshelf_httpx_verify()) as client:
             bookshelfURL = os.environ.get("bookshelfURL")
             bookshelfToken = os.environ.get("bookshelfToken")
             api_url = f"{bookshelfURL}/api{progress_endpoint}?token={bookshelfToken}"
@@ -1391,7 +1449,7 @@ async def bookshelf_search_books(title: str, provider=DEFAULT_PROVIDER, author='
         params = {"title": title, "author": author, "provider": provider}
 
     # GET Request for book title
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(verify=_bookshelf_httpx_verify()) as client:
         response = await client.get(url=bookshelfURL, params=params, headers=tokenHeaders)
 
         if response.status_code == 200:

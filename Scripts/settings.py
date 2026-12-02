@@ -27,6 +27,10 @@ SERVER_URL = os.environ.get("bookshelfURL")
 
 OPT_IMAGE_URL = os.getenv('OPT_IMAGE_URL', '')
 
+# Optional CA bundle for Audiobookshelf servers behind a private/local CA.
+# Set bookshelfCAFile to a PEM bundle path inside the container/host.
+BOOKSHELF_CA_FILE = (os.getenv('bookshelfCAFile') or os.getenv('BOOKSHELF_CA_FILE') or '').strip()
+
 # Client ID
 CLIENT_ID = os.getenv('CLIENT_ID', '')
 
@@ -77,6 +81,7 @@ current_config = {
     "VERSION": versionNumber,
     "SERVER_URL": SERVER_URL,
     "OPT_IMAGE_URL": OPT_IMAGE_URL,
+    "BOOKSHELF_CA_FILE": BOOKSHELF_CA_FILE,
     "TIMEZONE": TIMEZONE,
     "PLAYBACK_ROLE": PLAYBACK_ROLE,
     "OWNER_ONLY": OWNER_ONLY,

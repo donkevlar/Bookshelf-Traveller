@@ -24,6 +24,7 @@ services:
       # - DISCORD_TOKEN=your_discord_token
       # - bookshelfURL=https://your-abs-server.com
       # - bookshelfToken=your_abs_token
+      # - bookshelfCAFile=/path/to/ca-bundle.pem  # optional, for private/local CA HTTPS
       
     # Optional: healthcheck override
     healthcheck:

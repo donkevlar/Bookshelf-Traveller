@@ -2493,7 +2493,7 @@ async def test_abs_connection(request: TestConnectionRequest):
     import httpx
 
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, verify=c._bookshelf_httpx_verify()) as client:
             response = await client.get(
                 f"{request.url}/api/me?token={request.token}"
             )
@@ -2570,7 +2570,7 @@ async def cover_proxy(item_id: str):
     url = f"{server_url}/api/items/{item_id}/cover?token={token}"
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with httpx.AsyncClient(timeout=10, verify=c._bookshelf_httpx_verify()) as client:
             r = await client.get(url, headers=headers)
             if r.status_code == 200:
                 content_type = r.headers.get("content-type", "image/jpeg")
