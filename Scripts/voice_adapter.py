@@ -88,22 +88,30 @@ class VoiceAdapter:
         ev = self.connected_events.setdefault(guild_id, threading.Event())
         return ev.wait(timeout)
 
-    def play(self, guild_id: int, source: discord.AudioSource):
+    def play(self, guild_id: int, source: discord.AudioSource, on_end=None):
+        callback = on_end if on_end is not None else getattr(source, "_on_end", None)
+
         def _do():
             vc = self.voice_clients.get(guild_id)
             if not vc or not vc.is_connected():
                 logger.error(f"[VOICE] Play requested but not connected (guild {guild_id})")
                 return
 
+            def _after(err):
+                if err:
+                    logger.error(f"[VOICE] Playback ended with error (guild {guild_id}) err={err}")
+                else:
+                    logger.info(f"[VOICE] Playback ended (guild {guild_id}) err={err}")
+                if callback:
+                    try:
+                        callback(err)
+                    except Exception as cb_err:
+                        logger.exception(f"[VOICE] on_end callback failed (guild {guild_id}): {cb_err}")
+
             try:
                 if vc.is_playing() or vc.is_paused():
                     vc.stop()
-                vc.play(
-                    source,
-                    after=lambda err: logger.info(
-                        f"[VOICE] Playback ended (guild {guild_id}) err={err}"
-                    )
-                )
+                vc.play(source, after=_after)
             except Exception as e:
                 logger.exception(f"[VOICE] Play failed: {e}")
 
@@ -148,9 +156,9 @@ class VoiceStateShim:
         self.guild_id = guild_id
         self.channel = channel  # keep ctx.voice_state.channel working
 
-    async def play(self, source):
+    async def play(self, source, on_end=None):
         # keep 'await' compatibility for existing code, but do not block
-        self._adapter.play(self.guild_id, source)
+        self._adapter.play(self.guild_id, source, on_end=on_end)
 
     def pause(self):
         self._adapter.pause(self.guild_id)

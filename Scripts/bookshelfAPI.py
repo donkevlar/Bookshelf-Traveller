@@ -1105,7 +1105,7 @@ def _audio_track_url(content_url: str, bookshelf_url: str, token: str) -> str:
         url = content_url
     else:
         url = f"{bookshelf_url.rstrip('/')}/{content_url.lstrip('/')}"
-    if "/api/" in url and "token=" not in url:
+    if token and ("/api/" in url or "/s/" in url) and "token=" not in url:
         separator = "&" if "?" in url else "?"
         url = f"{url}{separator}token={token}"
     return url
@@ -1115,14 +1115,18 @@ def _build_audio_tracks(session_data: dict, library_item: dict, item_id: str, bo
                         token: str, fallback_ino: str = "", fallback_duration: float = 0) -> list:
     """Normalize Audiobookshelf session tracks into playback order.
 
-    The play-session response is authoritative: audioTracks carry the server
-    index, startOffset, and duration for each file. Older responses without
-    audioTracks fall back to library audioFiles sorted by their server index.
+    Preserves the direct `/api/items/{id}/file/{ino}?token=...` path for
+    podcasts and single-file books, and pairs multi-file books against
+    non-excluded library audioFiles sorted by server index.
     """
     media = library_item.get("media", {}) if isinstance(library_item, dict) else {}
-    audio_files = media.get("audioFiles", []) or []
+    raw_audio_files = media.get("audioFiles", []) or []
+    playable_audio_files = [
+        audio_file for audio_file in raw_audio_files
+        if isinstance(audio_file, dict) and not audio_file.get("exclude")
+    ]
     sorted_audio_files = sorted(
-        audio_files,
+        playable_audio_files,
         key=lambda audio_file: (
             audio_file.get("index") is None,
             audio_file.get("index", 0),
@@ -1132,23 +1136,87 @@ def _build_audio_tracks(session_data: dict, library_item: dict, item_id: str, bo
     def file_url(ino: str) -> str:
         return f"{bookshelf_url.rstrip('/')}/api/items/{item_id}/file/{ino}?token={token}" if ino else ""
 
+    def _safe_float(value, default=0.0):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    # Fast path 1: Podcasts (no media.audioFiles, explicit episode ino).
+    # Always use the direct authenticated file URL instead of session contentUrl.
+    if fallback_ino and not sorted_audio_files:
+        session_tracks = [t for t in (session_data.get("audioTracks") or []) if isinstance(t, dict)]
+        track_duration = _safe_float(
+            (session_tracks[0].get("duration") if session_tracks else None) or fallback_duration,
+            0.0,
+        )
+        track_title = session_tracks[0].get("title", "") if session_tracks else ""
+        return [{
+            "index": 0,
+            "startOffset": 0.0,
+            "duration": track_duration,
+            "title": track_title,
+            "url": file_url(fallback_ino),
+        }]
+
+    # Fast path 2: Single-file book — preserve exact V1.4.3a direct file playback.
+    if len(sorted_audio_files) == 1 and sorted_audio_files[0].get("ino"):
+        single_file = sorted_audio_files[0]
+        duration = _safe_float(single_file.get("duration") or fallback_duration, 0.0)
+        return [{
+            "index": single_file.get("index", 0),
+            "startOffset": 0.0,
+            "duration": duration,
+            "title": single_file.get("metadata", {}).get("filename", ""),
+            "url": file_url(single_file.get("ino", "")),
+        }]
+
     def metadata_key(metadata: dict) -> str:
         if not isinstance(metadata, dict):
             return ""
         rel_path = metadata.get("relPath") or metadata.get("filename") or metadata.get("path") or ""
         return str(rel_path).replace("\\", "/").rstrip("/").split("/")[-1].lower()
 
+    used_inos = set()
+
     def matching_audio_file(track: dict, position: int) -> dict:
-        # Pair by file metadata first, then by sorted playback position.
-        # Do not pair by raw index equality: Audiobookshelf session-track and
-        # library audioFile indexes are not guaranteed to share the same base,
-        # and an off-by-one pair can seek one file with another file's offset.
+        # 1. Direct ino match (either explicit field or embedded in contentUrl)
+        track_ino = str(track.get("ino") or "")
+        content_url = str(track.get("contentUrl") or "")
+        for audio_file in sorted_audio_files:
+            ino = str(audio_file.get("ino") or "")
+            if not ino or ino in used_inos:
+                continue
+            if (track_ino and ino == track_ino) or (f"/file/{ino}" in content_url):
+                used_inos.add(ino)
+                return audio_file
+
+        # 2. Filename/relPath metadata match
         track_key = metadata_key(track.get("metadata", {})) or metadata_key({"filename": track.get("title", "")})
         if track_key:
             for audio_file in sorted_audio_files:
+                ino = str(audio_file.get("ino") or "")
+                if ino and ino in used_inos:
+                    continue
                 if metadata_key(audio_file.get("metadata", {})) == track_key:
+                    if ino:
+                        used_inos.add(ino)
                     return audio_file
-        return sorted_audio_files[position] if position < len(sorted_audio_files) else {}
+
+        # 3. Filtered sorted playback position fallback
+        if position < len(sorted_audio_files):
+            candidate = sorted_audio_files[position]
+            ino = str(candidate.get("ino") or "")
+            if not ino or ino not in used_inos:
+                if ino:
+                    used_inos.add(ino)
+                return candidate
+        for audio_file in sorted_audio_files:
+            ino = str(audio_file.get("ino") or "")
+            if ino and ino not in used_inos:
+                used_inos.add(ino)
+                return audio_file
+        return {}
 
     def session_track_sort_key(track: dict):
         try:
@@ -1172,15 +1240,9 @@ def _build_audio_tracks(session_data: dict, library_item: dict, item_id: str, bo
         url = file_url(audio_file.get("ino", "")) or _audio_track_url(track.get("contentUrl", ""), bookshelf_url, token)
         if not url:
             continue
-        try:
-            duration = float(track.get("duration") or 0)
-        except (TypeError, ValueError):
-            duration = 0.0
+        duration = _safe_float(track.get("duration") or 0, 0.0)
         if duration <= 0 and audio_file:
-            try:
-                duration = float(audio_file.get("duration") or 0)
-            except (TypeError, ValueError):
-                duration = 0.0
+            duration = _safe_float(audio_file.get("duration") or 0, 0.0)
         try:
             start_offset = float(track.get("startOffset"))
         except (TypeError, ValueError):
@@ -1198,10 +1260,7 @@ def _build_audio_tracks(session_data: dict, library_item: dict, item_id: str, bo
             url = file_url(audio_file.get("ino", ""))
             if not url:
                 continue
-            try:
-                duration = float(audio_file.get("duration") or 0)
-            except (TypeError, ValueError):
-                duration = 0.0
+            duration = _safe_float(audio_file.get("duration") or 0, 0.0)
             tracks.append({
                 "index": audio_file.get("index", position),
                 "startOffset": None,

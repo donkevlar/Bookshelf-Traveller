@@ -72,6 +72,9 @@ class AudioPlayBack(Extension):
         self.audio_source = None          # discord.PCMVolumeTransformer
         self.audioTracks = []
         self.currentTrackIndex = 0
+        self._playback_generation = 0
+        self._advancing_track = False
+        self._bot_loop = None
         self.active_guild_id = None       # already exists, keep it
         self.context_voice_channel = None
         self.current_playback_time = 0
@@ -116,6 +119,24 @@ class AudioPlayBack(Extension):
     def _select_audio_track(tracks, global_time):
         return c.select_audio_track(tracks, global_time)
 
+    def _make_track_end_callback(self, generation: int):
+        """Return a thread-safe callback that advances multi-file books on track EOF."""
+        def _on_end(err):
+            if err:
+                logger.error(f"Audio track playback ended with error: {err}")
+                return
+            if generation != self._playback_generation or self.play_state != 'playing':
+                return
+            tracks = getattr(self, 'audioTracks', []) or []
+            if (self.currentTrackIndex or 0) + 1 >= len(tracks):
+                return
+            loop = getattr(self, '_bot_loop', None)
+            if loop and not loop.is_closed():
+                loop.call_soon_threadsafe(
+                    lambda: asyncio.create_task(self._advance_to_next_track(expected_generation=generation))
+                )
+        return _on_end
+
     def _build_track_audio(self, track, global_time):
         track_start = float(track.get('startOffset') or 0)
         track_duration = float(track.get('duration') or 0)
@@ -123,41 +144,74 @@ class AudioPlayBack(Extension):
         if track_duration > 0:
             # Never seek exactly to EOF; FFmpeg would produce no audio.
             local_offset = min(local_offset, max(track_duration - 0.5, 0.0))
+
+        track_url = track['url']
+        before_parts = []
+        if isinstance(track_url, str) and track_url.startswith(('http://', 'https://')):
+            before_parts.append("-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5")
+        before_parts.append("-re")
+        if local_offset > 0:
+            before_parts.append(f"-ss {local_offset}")
+
         ffmpeg_audio = discord.FFmpegPCMAudio(
-            track['url'],
-            before_options=f"-re -ss {local_offset}",
+            track_url,
+            before_options=" ".join(before_parts),
             options=""
         )
-        return discord.PCMVolumeTransformer(ffmpeg_audio, volume=self.volume)
+        audio = discord.PCMVolumeTransformer(ffmpeg_audio, volume=self.volume)
 
-    async def _advance_to_next_track(self):
+        self._playback_generation += 1
+        generation = self._playback_generation
+        if len(getattr(self, 'audioTracks', []) or []) > 1:
+            audio._on_end = self._make_track_end_callback(generation)
+        return audio
+
+    async def _advance_to_next_track(self, expected_generation=None):
         """Start the next Audiobookshelf track after the current file ends."""
+        if self._advancing_track:
+            return False
+        if expected_generation is not None and expected_generation != self._playback_generation:
+            return False
+        if self.play_state != 'playing':
+            return False
+
         tracks = getattr(self, 'audioTracks', []) or []
         next_index = (self.currentTrackIndex or 0) + 1
         if next_index >= len(tracks):
             return False
 
-        track = tracks[next_index]
-        track_start = float(track.get('startOffset') or 0)
-        logger.info(
-            f"Advancing to audio track {next_index + 1}/{len(tracks)} "
-            f"(server index {track.get('index')}) at {track_start}s"
-        )
-        audio = self._build_track_audio(track, track_start)
-        self.audioObj = audio
-        self.currentTrackIndex = next_index
-        self.currentTime = track_start
-        self.nextTime = track_start
-        self.stream_started = False
+        self._advancing_track = True
+        try:
+            track = tracks[next_index]
+            track_start = float(track.get('startOffset') or 0)
+            logger.info(
+                f"Advancing to audio track {next_index + 1}/{len(tracks)} "
+                f"(server index {track.get('index')}) at {track_start}s"
+            )
+            old_audio = getattr(self, 'audioObj', None)
+            audio = self._build_track_audio(track, track_start)
+            self.audioObj = audio
+            self.currentTrackIndex = next_index
+            self.currentTime = track_start
+            self.nextTime = track_start
+            self.stream_started = False
 
-        if self.audio_context and getattr(self.audio_context, 'voice_state', None):
-            await self.audio_context.voice_state.play(audio)
-        elif self.active_guild_id:
-            voice_adapter.play(self.active_guild_id, audio)
-        else:
-            logger.error("Cannot advance track - no active voice connection")
-            return False
-        return True
+            if getattr(self, 'voice_state', None):
+                await self.voice_state.play(audio)
+            elif self.active_guild_id:
+                voice_adapter.play(self.active_guild_id, audio)
+            else:
+                logger.error("Cannot advance track - no active voice connection")
+                return False
+
+            if old_audio is not None and old_audio is not audio:
+                try:
+                    old_audio.cleanup()
+                except Exception as cleanup_err:
+                    logger.debug(f"Error cleaning up previous track audio: {cleanup_err}")
+            return True
+        finally:
+            self._advancing_track = False
 
     async def build_session(self, item_id: str, start_time: float = None, force_restart: bool = False,
                             episode_index: int = 0):
@@ -252,6 +306,10 @@ class AudioPlayBack(Extension):
 
             # Reset stream detection for each new session
             self.stream_started = False
+            try:
+                self._bot_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._bot_loop = None
 
             # Build discord.py audio object for the track containing the
             # global start time. FFmpeg seeks within that file only.
@@ -517,6 +575,10 @@ class AudioPlayBack(Extension):
             logger.debug("Stopped auto_kill_session task")
 
         # Stop voice playback if active
+        # Invalidate any pending multi-track end callbacks before stopping voice
+        self._playback_generation += 1
+        self._advancing_track = False
+
         try:
             if getattr(self, "voice_state", None):
                 self.voice_state.stop()
