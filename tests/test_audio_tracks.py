@@ -22,6 +22,24 @@ class TestAudioTracks(unittest.TestCase):
         self.assertEqual([track['startOffset'] for track in tracks], [0.0, 100.0])
         self.assertTrue(tracks[0]['url'].endswith('/api/items/book/file/ino1?token=secret'))
 
+    def test_session_tracks_prefer_direct_file_url_over_hls_content_url(self):
+        session_data = {
+            'audioTracks': [
+                {'index': 1, 'startOffset': 0, 'duration': 100, 'contentUrl': '/hls/session/master.m3u8'},
+            ]
+        }
+        library_item = {
+            'media': {
+                'audioFiles': [
+                    {'index': 1, 'ino': 'ino1', 'duration': 100, 'metadata': {'filename': '01.mp3'}},
+                ]
+            }
+        }
+        tracks = bookshelfAPI._build_audio_tracks(
+            session_data, library_item, 'book', 'https://abs.example', 'secret'
+        )
+        self.assertEqual(tracks[0]['url'], 'https://abs.example/api/items/book/file/ino1?token=secret')
+
     def test_fallback_audio_files_sorted_by_server_index(self):
         library_item = {
             'media': {

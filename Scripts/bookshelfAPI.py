@@ -1132,23 +1132,32 @@ def _build_audio_tracks(session_data: dict, library_item: dict, item_id: str, bo
     def file_url(ino: str) -> str:
         return f"{bookshelf_url.rstrip('/')}/api/items/{item_id}/file/{ino}?token={token}" if ino else ""
 
+    def matching_audio_file(track: dict, position: int) -> dict:
+        track_index = track.get("index")
+        for audio_file in sorted_audio_files:
+            if audio_file.get("index") == track_index:
+                return audio_file
+        return sorted_audio_files[position] if position < len(sorted_audio_files) else {}
+
     tracks = []
     session_tracks = session_data.get("audioTracks") or []
     for position, track in enumerate(session_tracks):
         if not isinstance(track, dict):
             continue
-        url = _audio_track_url(track.get("contentUrl", ""), bookshelf_url, token)
-        if not url and position < len(sorted_audio_files):
-            url = file_url(sorted_audio_files[position].get("ino", ""))
+        audio_file = matching_audio_file(track, position)
+        # Prefer the direct file endpoint that worked before multi-track
+        # support. Session contentUrl can be an HLS/transcode URL, which
+        # FFmpegPCMAudio may not start reliably with input seeking.
+        url = file_url(audio_file.get("ino", "")) or _audio_track_url(track.get("contentUrl", ""), bookshelf_url, token)
         if not url:
             continue
         try:
             duration = float(track.get("duration") or 0)
         except (TypeError, ValueError):
             duration = 0.0
-        if duration <= 0 and position < len(sorted_audio_files):
+        if duration <= 0 and audio_file:
             try:
-                duration = float(sorted_audio_files[position].get("duration") or 0)
+                duration = float(audio_file.get("duration") or 0)
             except (TypeError, ValueError):
                 duration = 0.0
         try:
@@ -1256,9 +1265,9 @@ async def bookshelf_audio_obj(item_id: str, episode_index: int = 0):
     headers = {'Content-Type': 'application/json'}
     data = {
         "deviceInfo": {"clientName": "Bookshelf-Traveller", "deviceId": "Bookshelf-Traveller"},
-        "supportedMimeTypes": ["audio/flac", "audio/mp4"],
+        "supportedMimeTypes": ["audio/flac", "audio/mp4", "audio/mpeg", "audio/mp3", "audio/ogg", "audio/wav"],
         "mediaPlayer": "Discord",
-        "forceDirectPlay": "true"
+        "forceDirectPlay": True
     }
 
     episode_info = None
