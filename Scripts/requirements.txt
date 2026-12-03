@@ -1,6 +1,7 @@
 requests
-discord-py-interactions
-discord.py[voice]
+discord-py-interactions>=5.16.0,<6.0.0
+discord.py[voice]>=2.7.1,<2.8.0
+davey>=0.1.6,<0.2.0
 python-dotenv
 httpx
 json5
