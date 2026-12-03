@@ -1132,18 +1132,39 @@ def _build_audio_tracks(session_data: dict, library_item: dict, item_id: str, bo
     def file_url(ino: str) -> str:
         return f"{bookshelf_url.rstrip('/')}/api/items/{item_id}/file/{ino}?token={token}" if ino else ""
 
+    def metadata_key(metadata: dict) -> str:
+        if not isinstance(metadata, dict):
+            return ""
+        rel_path = metadata.get("relPath") or metadata.get("filename") or metadata.get("path") or ""
+        return str(rel_path).replace("\\", "/").rstrip("/").split("/")[-1].lower()
+
     def matching_audio_file(track: dict, position: int) -> dict:
-        track_index = track.get("index")
-        for audio_file in sorted_audio_files:
-            if audio_file.get("index") == track_index:
-                return audio_file
+        # Pair by file metadata first, then by sorted playback position.
+        # Do not pair by raw index equality: Audiobookshelf session-track and
+        # library audioFile indexes are not guaranteed to share the same base,
+        # and an off-by-one pair can seek one file with another file's offset.
+        track_key = metadata_key(track.get("metadata", {})) or metadata_key({"filename": track.get("title", "")})
+        if track_key:
+            for audio_file in sorted_audio_files:
+                if metadata_key(audio_file.get("metadata", {})) == track_key:
+                    return audio_file
         return sorted_audio_files[position] if position < len(sorted_audio_files) else {}
 
+    def session_track_sort_key(track: dict):
+        try:
+            start_offset = float(track.get("startOffset"))
+        except (TypeError, ValueError):
+            start_offset = None
+        index = track.get("index")
+        return (
+            start_offset is None,
+            start_offset if start_offset is not None else 0,
+            index if isinstance(index, (int, float)) else 0,
+        )
+
     tracks = []
-    session_tracks = session_data.get("audioTracks") or []
-    for position, track in enumerate(session_tracks):
-        if not isinstance(track, dict):
-            continue
+    session_tracks = [track for track in (session_data.get("audioTracks") or []) if isinstance(track, dict)]
+    for position, track in enumerate(sorted(session_tracks, key=session_track_sort_key)):
         audio_file = matching_audio_file(track, position)
         # Prefer the direct file endpoint that worked before multi-track
         # support. Session contentUrl can be an HLS/transcode URL, which
@@ -1224,10 +1245,14 @@ def select_audio_track(tracks: list, global_time: float):
         start = float(track.get("startOffset") or 0)
         duration = float(track.get("duration") or 0)
         if global_time < start + duration or position == len(tracks) - 1:
-            offset = min(max(global_time - start, 0.0), duration) if duration > 0 else max(global_time - start, 0.0)
+            offset = max(global_time - start, 0.0)
+            if duration > 0:
+                # Never seek exactly to EOF; FFmpeg would produce no audio.
+                offset = min(offset, max(duration - 0.5, 0.0))
             return position, track, offset
     last_track = tracks[-1]
-    return len(tracks) - 1, last_track, float(last_track.get("duration") or 0)
+    last_duration = float(last_track.get("duration") or 0)
+    return len(tracks) - 1, last_track, max(last_duration - 0.5, 0.0) if last_duration > 0 else 0.0
 
 
 async def bookshelf_audio_obj(item_id: str, episode_index: int = 0):

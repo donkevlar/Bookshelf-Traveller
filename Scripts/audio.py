@@ -121,7 +121,8 @@ class AudioPlayBack(Extension):
         track_duration = float(track.get('duration') or 0)
         local_offset = max(float(global_time or 0) - track_start, 0.0)
         if track_duration > 0:
-            local_offset = min(local_offset, track_duration)
+            # Never seek exactly to EOF; FFmpeg would produce no audio.
+            local_offset = min(local_offset, max(track_duration - 0.5, 0.0))
         ffmpeg_audio = discord.FFmpegPCMAudio(
             track['url'],
             before_options=f"-re -ss {local_offset}",
@@ -263,7 +264,8 @@ class AudioPlayBack(Extension):
             self.currentTrackIndex = track_position
             logger.info(
                 f"Selected audio track {track_position + 1}/{len(audio_tracks)} "
-                f"(server index {selected_track.get('index')}) at local offset {track_offset}s"
+                f"(server index {selected_track.get('index')}, title {selected_track.get('title', '')!r}, "
+                f"duration {selected_track.get('duration')}s) at local offset {track_offset}s"
             )
             audio = self._build_track_audio(selected_track, actual_start_time)
 
