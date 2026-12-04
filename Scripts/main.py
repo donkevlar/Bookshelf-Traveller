@@ -126,6 +126,7 @@ Thread(target=start_voice_client, daemon=True).start()
 
 from voice_adapter import VoiceAdapter
 voice_adapter = VoiceAdapter(voice_client)
+bot.voice_adapter = voice_adapter
 
 # Event listener
 @listen()
