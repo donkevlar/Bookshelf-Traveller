@@ -98,7 +98,7 @@ def successMSG(endpoint, status):
 
 
 async def bookshelf_conn(endpoint: str, Headers=None, Data=None, Token=True, GET=False,
-                         POST=False, params=None):
+                         POST=False, params=None, PATCH=False):
     """
     :param endpoint:
     :param Headers:
@@ -106,6 +106,7 @@ async def bookshelf_conn(endpoint: str, Headers=None, Data=None, Token=True, GET
     :param Token:
     :param GET:
     :param POST:
+    :param PATCH:
     :param params:
     :return: r -> requests or httpx object if status 200.
     """
@@ -120,26 +121,18 @@ async def bookshelf_conn(endpoint: str, Headers=None, Data=None, Token=True, GET
     if not endpoint.startswith("/"):
         endpoint = "/" + endpoint
 
-    tokenInsert = f"?token={bookshelfToken}" if (Token and bookshelfToken) else ""
-
     if params:
         p_str = str(params)
-        if tokenInsert:
-            if p_str.startswith("?") or p_str.startswith("&"):
-                additional_params = "&" + p_str[1:]
-            else:
-                additional_params = "&" + p_str
+        if p_str.startswith("?"):
+            additional_params = p_str
+        elif p_str.startswith("&"):
+            additional_params = "?" + p_str[1:]
         else:
-            if p_str.startswith("?"):
-                additional_params = p_str
-            elif p_str.startswith("&"):
-                additional_params = "?" + p_str[1:]
-            else:
-                additional_params = "?" + p_str
+            additional_params = "?" + p_str
     else:
         additional_params = ""
 
-    link = f"{API_URL}{endpoint}{tokenInsert}{additional_params}"
+    link = f"{API_URL}{endpoint}{additional_params}"
     if __name__ == '__main__':
         print(link)
     # Create an HTTPX client
@@ -167,6 +160,11 @@ async def bookshelf_conn(endpoint: str, Headers=None, Data=None, Token=True, GET
             if r.status_code == 404:
                 logger.warning(f"404: POST {link} returned 404")
 
+            return r
+        elif PATCH:
+            r = await client.patch(link, headers=req_headers, json=Data)
+            if r.status_code == 404:
+                logger.warning(f"404: PATCH {link} returned 404")
             return r
         else:
             logger.warning('Must include GET, POST or PATCH in arguments')
@@ -244,14 +242,16 @@ def bookshelf_user_login(username='', password='', token=''):
     :return: user_info(dict) -> keys: username, token, type
     """
     endpoint = "/login"
-    token_endpoint = f"/api/authorize?token={token}"
+    token_endpoint = "/api/authorize"
     bookshelfURL = os.environ.get("bookshelfURL")
     url = f"{bookshelfURL}{endpoint}"
     headers = {'Content-Type': 'application/json'}
     d = {"username": username, "password": str(password)}
     user_info = {}
     if token != '':
-        r = requests.post(f"{bookshelfURL}{token_endpoint}", verify=_bookshelf_requests_verify())
+        r = requests.post(f"{bookshelfURL}{token_endpoint}",
+                          headers={'Authorization': f'Bearer {token}'},
+                          verify=_bookshelf_requests_verify())
     elif username != '' and password != '':
         r = requests.post(url=f"{url}", json=d, headers=headers, verify=_bookshelf_requests_verify())
     else:
@@ -616,23 +616,18 @@ async def bookshelf_mark_book_finished(item_id: str, session_id: str, episode_id
             'finishedAt': int(time.time() * 1000)  # Current timestamp in milliseconds
         }
 
-        # Use PATCH method for progress update
-        async with httpx.AsyncClient(verify=_bookshelf_httpx_verify()) as client:
-            bookshelfURL = os.environ.get("bookshelfURL")
-            bookshelfToken = os.environ.get("bookshelfToken")
-            api_url = f"{bookshelfURL}/api{progress_endpoint}?token={bookshelfToken}"
+        progress_response = await bookshelf_conn(
+            progress_endpoint, PATCH=True, Data=progress_update,
+            Headers={'Content-Type': 'application/json'})
 
-            progress_response = await client.patch(api_url, json=progress_update,
-                                                   headers={'Content-Type': 'application/json'})
-
-            if progress_response.status_code == 200:
-                logger.info(
-                    f"Successfully marked {media_type} {'episode ' + episode_id if episode_id else item_id} as finished")
-                return True
-            else:
-                logger.warning(
-                    f"Failed to update progress endpoint. Status: {progress_response.status_code}, Response: {progress_response.text}")
-                return False
+        if progress_response.status_code == 200:
+            logger.info(
+                f"Successfully marked {media_type} {'episode ' + episode_id if episode_id else item_id} as finished")
+            return True
+        else:
+            logger.warning(
+                f"Failed to update progress endpoint. Status: {progress_response.status_code}, Response: {progress_response.text}")
+            return False
 
     except Exception as e:
         logger.error(f"Error marking {media_type if 'media_type' in locals() else 'item'} as finished: {e}")
@@ -680,23 +675,18 @@ async def bookshelf_mark_book_unfinished(item_id: str, episode_id: str = None):
             'currentTime': 0.0
         }
 
-        # Use PATCH method for progress update
-        async with httpx.AsyncClient(verify=_bookshelf_httpx_verify()) as client:
-            bookshelfURL = os.environ.get("bookshelfURL")
-            bookshelfToken = os.environ.get("bookshelfToken")
-            api_url = f"{bookshelfURL}/api{progress_endpoint}?token={bookshelfToken}"
+        progress_response = await bookshelf_conn(
+            progress_endpoint, PATCH=True, Data=progress_update,
+            Headers={'Content-Type': 'application/json'})
 
-            progress_response = await client.patch(api_url, json=progress_update,
-                                                   headers={'Content-Type': 'application/json'})
-
-            if progress_response.status_code == 200:
-                media_name = f"podcast episode {episode_id}" if episode_id else f"book {item_id}"
-                logger.info(f"Successfully marked {media_name} as not finished")
-                return True
-            else:
-                logger.error(
-                    f"404 SOURCE: Failed to update progress endpoint {progress_endpoint}. Status: {progress_response.status_code}, Response: {progress_response.text}")
-                return False
+        if progress_response.status_code == 200:
+            media_name = f"podcast episode {episode_id}" if episode_id else f"book {item_id}"
+            logger.info(f"Successfully marked {media_name} as not finished")
+            return True
+        else:
+            logger.error(
+                f"404 SOURCE: Failed to update progress endpoint {progress_endpoint}. Status: {progress_response.status_code}, Response: {progress_response.text}")
+            return False
 
     except Exception as e:
         media_name = f"podcast episode {episode_id}" if episode_id else f"book {item_id}"

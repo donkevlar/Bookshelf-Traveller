@@ -330,7 +330,7 @@ class PrimaryCommands(Extension):
                 aggregate_time = session_lines[5].split(': ')[1]
 
                 cover_link = await c.bookshelf_cover_image(library_ID)
-                logger.info(f"cover url: {cover_link}")
+                logger.debug("Fetched cover for library item %s", library_ID)
 
                 # Create Embed Message
                 embed_message = Embed(
