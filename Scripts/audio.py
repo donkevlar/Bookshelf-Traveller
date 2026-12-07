@@ -5,7 +5,6 @@ import pytz
 from interactions import *
 
 import discord
-from main import voice_adapter
 from voice_adapter import VoiceStateShim
 
 import bookshelfAPI as c
@@ -47,6 +46,7 @@ def time_converter(time_sec: int) -> str:
 
 class AudioPlayBack(Extension):
     def __init__(self, bot):
+        self.voice_adapter = bot.voice_adapter
         # ABS Variables
         self.cover_image = ''
         self.bookItemID = ''
@@ -199,7 +199,7 @@ class AudioPlayBack(Extension):
             if getattr(self, 'voice_state', None):
                 await self.voice_state.play(audio)
             elif self.active_guild_id:
-                voice_adapter.play(self.active_guild_id, audio)
+                self.voice_adapter.play(self.active_guild_id, audio)
             else:
                 logger.error("Cannot advance track - no active voice connection")
                 return False
@@ -370,7 +370,7 @@ class AudioPlayBack(Extension):
 
         # Don't sync until FFmpeg is actually streaming
         if not self.stream_started:
-            vc = voice_adapter.voice_clients.get(self.active_guild_id)
+            vc = self.voice_adapter.voice_clients.get(self.active_guild_id)
             if vc and vc.is_playing():
                 self.stream_started = True
                 logger.info("🎵 Playback confirmed (discord.py)")
@@ -381,7 +381,7 @@ class AudioPlayBack(Extension):
         # A multi-file book ends one FFmpeg source per Audiobookshelf track.
         # Advance before syncing so server progress does not keep moving while
         # Discord is silent between files.
-        vc = voice_adapter.voice_clients.get(self.active_guild_id)
+        vc = self.voice_adapter.voice_clients.get(self.active_guild_id)
         if self.play_state == 'playing' and vc and vc.is_connected() and not vc.is_playing() and not vc.is_paused():
             if await self._advance_to_next_track():
                 return
@@ -600,7 +600,7 @@ class AudioPlayBack(Extension):
                 await self.voice_state.disconnect()
                 logger.debug("Disconnected from voice channel")
             elif getattr(self, "active_guild_id", None):
-                voice_adapter.disconnect(self.active_guild_id)
+                self.voice_adapter.disconnect(self.active_guild_id)
                 logger.debug("Disconnected from voice channel via voice_adapter")
         except Exception as e:
             logger.debug(f"Error disconnecting from voice: {e}")
@@ -1303,10 +1303,10 @@ class AudioPlayBack(Extension):
                     guild_id = ctx.guild.id
                     channel = ctx.author.voice.channel
 
-                    voice_adapter.connect(guild_id, channel.id)
+                    self.voice_adapter.connect(guild_id, channel.id)
 
                     self.voice_state = VoiceStateShim(
-                        voice_adapter,
+                        self.voice_adapter,
                         guild_id,
                         channel
                     )
@@ -1346,7 +1346,7 @@ class AudioPlayBack(Extension):
 
                     logger.info(f"Beginning audio stream" + (" from the beginning" if startover else ""))
 
-                    if not voice_adapter.wait_connected(guild_id, timeout=10.0):
+                    if not self.voice_adapter.wait_connected(guild_id, timeout=10.0):
                         raise RuntimeError("Timed out waiting for voice connection")
 
                     self.activeSessions += 1
@@ -1385,11 +1385,11 @@ class AudioPlayBack(Extension):
                 guild_id = ctx.guild.id
                 channel = ctx.author.voice.channel
 
-                voice_adapter.connect(guild_id, channel.id)
-                if not voice_adapter.wait_connected(guild_id, timeout=10.0):
+                self.voice_adapter.connect(guild_id, channel.id)
+                if not self.voice_adapter.wait_connected(guild_id, timeout=10.0):
                     raise RuntimeError("Timed out waiting for voice connection")
 
-                self.voice_state = VoiceStateShim(voice_adapter, guild_id, channel)
+                self.voice_state = VoiceStateShim(self.voice_adapter, guild_id, channel)
                 self.active_guild_id = guild_id
 
                 if not self.session_update.running:
@@ -1555,7 +1555,7 @@ class AudioPlayBack(Extension):
                    dm_permission=False)
     @check_session_control()
     async def stop_audio(self, ctx: SlashContext):
-        guild_has_voice = ctx.guild and ctx.guild.id in voice_adapter.voice_clients
+        guild_has_voice = ctx.guild and ctx.guild.id in self.voice_adapter.voice_clients
         if getattr(self, "voice_state", None) or guild_has_voice:
             logger.info(f"executing command /stop")
             await ctx.send(content="Stopping playback.", ephemeral=True)
