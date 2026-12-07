@@ -26,7 +26,7 @@ EXPOSE 12359
 
 # Health check (now includes web UI check)
 HEALTHCHECK --interval=1m --timeout=10s --retries=1 \
-  CMD python3 healthcheck.py || exit 1
+  CMD ["python3", "healthcheck.py"]
 
 # Environment variables for configuration
 ENV WEBUI_ENABLED=true

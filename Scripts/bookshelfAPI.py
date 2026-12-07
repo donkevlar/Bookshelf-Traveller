@@ -234,7 +234,7 @@ def bookshelf_test_connection():
 
 
 # Used to retrieve the token for the user logging in
-def bookshelf_user_login(username='', password='', token=''):
+def bookshelf_user_login(username='', password='', token='', *, timeout=(3.05, 10)):
     """
     :param username:
     :param password:
@@ -251,9 +251,10 @@ def bookshelf_user_login(username='', password='', token=''):
     if token != '':
         r = requests.post(f"{bookshelfURL}{token_endpoint}",
                           headers={'Authorization': f'Bearer {token}'},
-                          verify=_bookshelf_requests_verify())
+                          verify=_bookshelf_requests_verify(), timeout=timeout)
     elif username != '' and password != '':
-        r = requests.post(url=f"{url}", json=d, headers=headers, verify=_bookshelf_requests_verify())
+        r = requests.post(url=f"{url}", json=d, headers=headers,
+                          verify=_bookshelf_requests_verify(), timeout=timeout)
     else:
         return print("invalid user arguments")
 
