@@ -354,10 +354,10 @@ class AudioPlayBack(Extension):
             self.needs_restart = False
 
             restart_success = await self.restart_media_from_beginning()
-            if restart_success and self.audio_context and self.audio_context.voice_state:
+            if restart_success and self.voice_state:
                 try:
-                    await self.audio_context.voice_state.stop()
-                    await self.audio_context.voice_state.play(self.audioObj)
+                    self.voice_state.stop()
+                    await self.voice_state.play(self.audioObj)
                     # Task continues running normally
                 except Exception as e:
                     logger.error(f"Error starting playback after restart: {e}")
