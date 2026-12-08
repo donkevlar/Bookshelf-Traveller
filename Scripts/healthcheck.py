@@ -19,9 +19,8 @@ async def check_database_connection():
         db_path = 'db/wishlist.db'
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
 
-        # Try to connect to SQLite
-        conn = await aiosqlite.connect(db_path)
-        await conn.close()
+        async with aiosqlite.connect(db_path, timeout=1) as conn:
+            await conn.execute('SELECT 1')
         logger.debug('SQLite connection successful')
         return True
     except Exception as e:
@@ -30,33 +29,26 @@ async def check_database_connection():
 
 
 async def main():
-    if __name__ == "__main__":
-        try:
-            # Check Audiobookshelf connection
-            user_token = os.getenv('bookshelfToken')
-            result = bookshelf_user_login(token=user_token)
+    try:
+        # Leave time inside Docker's ten-second deadline for database cleanup.
+        result = bookshelf_user_login(
+            token=os.getenv('bookshelfToken'), timeout=(2, 2))
+        if not result or not result.get('token'):
+            print('HEALTHCHECK FAILED: Audiobookshelf connection failed', file=sys.stderr)
+            return 1
 
-            if not result:
-                print('HEALTHCHECK FAILED: Audiobookshelf connection failed', file=None)
-                sys.exit(1)
+        db_check = await asyncio.wait_for(check_database_connection(), timeout=2)
+        if not db_check:
+            print('HEALTHCHECK FAILED: Database connection failed', file=sys.stderr)
+            return 1
 
-            logger.debug('Audiobookshelf connection successful')
-
-            # Check database connection
-            db_check = await check_database_connection()
-
-            if not db_check:
-                print('HEALTHCHECK FAILED: Database connection failed', file=None)
-                sys.exit(1)
-
-            # All checks passed
-            print('HEALTHCHECK SUCCEEDED!', file=None)
-            sys.exit(0)
-
-        except Exception as e:
-            print('HEALTHCHECK FAILED!', e, file=None)
-            sys.exit(1)
+        print('HEALTHCHECK SUCCEEDED!')
+        return 0
+    except Exception as error:
+        print('HEALTHCHECK FAILED:', error, file=sys.stderr)
+        return 1
 
 
-logger.debug('RUNNING HEALTHCHECK')
-asyncio.run(main())
+if __name__ == "__main__":
+    logger.debug('RUNNING HEALTHCHECK')
+    sys.exit(asyncio.run(main()))
