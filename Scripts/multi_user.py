@@ -151,7 +151,6 @@ class MultiUser(Extension):
 
         logger.info("Attempting to find logged in user...")
         user_result = search_user_db(int(author_discord_id), abs_username)
-        print(user_result)
 
         if not user_result:
             logger.info("SQLite DB search returned nothing, attempting to insert new record.")
@@ -172,7 +171,7 @@ class MultiUser(Extension):
 
         else:
             logger.info("SQLite found associated token, proceeding to update ENV VARS...")
-            retrieved_token = [0][0]
+            retrieved_token = user_result[0]
             retrieved_token = str(retrieved_token)
 
             abs_stored_token = os.environ.get('bookshelfToken')
