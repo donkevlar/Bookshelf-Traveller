@@ -1346,7 +1346,7 @@ class AudioPlayBack(Extension):
 
                     logger.info(f"Beginning audio stream" + (" from the beginning" if startover else ""))
 
-                    if not self.voice_adapter.wait_connected(guild_id, timeout=10.0):
+                    if not await self.voice_adapter.wait_connected(guild_id, timeout=10.0):
                         raise RuntimeError("Timed out waiting for voice connection")
 
                     self.activeSessions += 1
@@ -1386,7 +1386,7 @@ class AudioPlayBack(Extension):
                 channel = ctx.author.voice.channel
 
                 self.voice_adapter.connect(guild_id, channel.id)
-                if not self.voice_adapter.wait_connected(guild_id, timeout=10.0):
+                if not await self.voice_adapter.wait_connected(guild_id, timeout=10.0):
                     raise RuntimeError("Timed out waiting for voice connection")
 
                 self.voice_state = VoiceStateShim(self.voice_adapter, guild_id, channel)
