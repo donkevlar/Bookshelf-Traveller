@@ -932,7 +932,6 @@ class SubscriptionTask(Extension):
 
                         if not already_sent:
                             books_to_send.append(idx)
-                            await mark_message_as_sent(channel_id, book_id, 'finished-book')
                         else:
                             logger.debug(
                                 f"Skipping duplicate message for finished book {book_id} in channel {channel_id}")
@@ -950,6 +949,11 @@ class SubscriptionTask(Extension):
                                 content="These books have been recently finished in your library!")
                             for embed in embeds_to_send:
                                 await channel_query.send(embed=embed)
+
+                        for idx in books_to_send:
+                            if idx < len(embeds):
+                                await mark_message_as_sent(
+                                    channel_id, book_list[idx].get('libraryItemId'), 'finished-book')
 
                         logger.info(f"Sent {len(embeds_to_send)} finished book notifications to channel {channel_id}")
                     else:
