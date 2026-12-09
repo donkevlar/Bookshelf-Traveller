@@ -1139,6 +1139,7 @@ class AudioPlayBack(Extension):
         )
 
     # Audio Core Functions
+    @check_session_control("start")
     async def _play_audio_core(self, ctx, book, startover=False, episode=1):
         if not self.bot.is_ready or not ctx.author.voice:
             await ctx.send(content="Bot is not ready or author not in voice channel, please try again later.",
@@ -1422,7 +1423,6 @@ class AudioPlayBack(Extension):
                   description="For podcasts: episode number to play (1 = newest, 2 = second newest, etc.)",
                   opt_type=OptionType.INTEGER,
                   min_value=1)
-    @check_session_control("start")
     async def play_audio(self, ctx: SlashContext, book: str, startover=False, episode=1):
         await self._play_audio_core(ctx, book, startover, episode)
 
@@ -3177,6 +3177,9 @@ class AudioPlayBack(Extension):
     @component_callback('toggle_series_auto_button')
     async def callback_toggle_series_auto_button(self, ctx: ComponentContext):
         """Toggle series auto-progression mode"""
+        if not await can_control_session(ctx, self):
+            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            return
         status = "enabled" if self.seriesAutoplay else "disabled"
 
         # Update UI
