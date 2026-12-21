@@ -1305,13 +1305,14 @@ def select_audio_track(tracks: list, global_time: float):
     return len(tracks) - 1, last_track, max(last_duration - 0.5, 0.0) if last_duration > 0 else 0.0
 
 
-async def bookshelf_audio_obj(item_id: str, episode_index: int = 0):
+async def bookshelf_audio_obj(item_id: str, episode_index: int = 0, episodes=None):
     """
     Enhanced audio object function with proper podcast episode support
 
     :param item_id: Book/Podcast item ID
     :param episode_index: Episode index for podcasts ONLY (0 = newest, 1 = second newest, etc.)
                          This parameter is IGNORED for books
+    :param episodes: Feed snapshot used to select episode_index
     :return: For books: (audio_tracks, currentTime, session_id, title, duration, episode_id)
              For podcasts: (audio_tracks, currentTime, session_id, title, duration, episode_id, episode_info)
     """
@@ -1349,22 +1350,17 @@ async def bookshelf_audio_obj(item_id: str, episode_index: int = 0):
     episode_id_for_session = None
 
     if mediaType == "podcast":
-        episodes = await bookshelf_get_podcast_episodes(item_id)
-
-        if not episodes:
-            logger.error("No episodes found in podcast")
+        if episodes is None:
+            episodes = await bookshelf_get_podcast_episodes(item_id)
+        if not episodes or not 0 <= episode_index < len(episodes):
+            logger.warning(f"Episode index {episode_index} unavailable")
             return None
-
-        # Validate episode index
-        if episode_index >= len(episodes):
-            logger.warning(f"Episode index {episode_index} out of range, using latest episode")
-            episode_index = 0
-        elif episode_index < 0:
-            logger.warning(f"Invalid episode index {episode_index}, using latest episode")
-            episode_index = 0
 
         selected_episode = episodes[episode_index]
         episode_id_for_session = selected_episode.get('id')
+        if not episode_id_for_session:
+            logger.warning("Selected episode has no ID")
+            return None
         episode_title = selected_episode.get('title', 'Unknown Episode')
 
         # Store episode info for later use
