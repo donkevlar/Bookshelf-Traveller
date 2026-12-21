@@ -214,7 +214,7 @@ class AudioPlayBack(Extension):
             self._advancing_track = False
 
     async def build_session(self, item_id: str, start_time: float = None, force_restart: bool = False,
-                            episode_index: int = 0):
+                            episode_index: int = 0, episodes=None):
         """
         Unified method to build audio session for any playback scenario.
     
@@ -222,6 +222,7 @@ class AudioPlayBack(Extension):
         - item_id: The library item ID to build session for
         - start_time: Optional time to start from (if None, uses server's current time)
         - force_restart: If True, starts from beginning regardless of server progress
+        - episodes: Feed snapshot used to select the episode
         - episode_index: For podcasts, which episode to play (0 = newest)
     
         Returns:
@@ -237,19 +238,11 @@ class AudioPlayBack(Extension):
 
                     if media_type == 'podcast':
                         # For podcasts, we need to get the episode list to find the episode ID
-                        if hasattr(self, 'podcastEpisodes') and self.podcastEpisodes and episode_index < len(
-                                self.podcastEpisodes):
-                            # Use existing episode data if available
-                            episode_id = self.podcastEpisodes[episode_index].get('id')
-                        else:
-                            # Get fresh episode data if not available
+                        if episodes is None:
                             episodes = await c.bookshelf_get_podcast_episodes(item_id)
-                            if episodes and episode_index < len(episodes):
-                                episode_id = episodes[episode_index].get('id')
-                            else:
-                                logger.warning(f"Could not find episode at index {episode_index} for podcast {item_id}")
-                                episode_id = None
-
+                        episode_id = None
+                        if episodes and 0 <= episode_index < len(episodes):
+                            episode_id = episodes[episode_index].get('id')
                         if episode_id:
                             await c.bookshelf_mark_book_unfinished(item_id, episode_id)
                             logger.info(f"Reset server progress for podcast episode {episode_id}")
@@ -265,7 +258,7 @@ class AudioPlayBack(Extension):
                     logger.warning(f"Failed to reset server progress for restart: {e}")
 
             # Get fresh audio object and session
-            result = await c.bookshelf_audio_obj(item_id, episode_index)
+            result = await c.bookshelf_audio_obj(item_id, episode_index, episodes)
             if not result:
                 raise Exception("Failed to get audio object")
 
@@ -785,7 +778,8 @@ class AudioPlayBack(Extension):
                 audio, actual_start_time, session_id, book_title, book_duration = await self.build_session(
                     item_id=preserved_book_id,
                     force_restart=True,
-                    episode_index=preserved_current_episode_index
+                    episode_index=preserved_current_episode_index,
+                    episodes=preserved_podcast_episodes
                 )
             else:
                 # For books, restart from beginning
@@ -1203,6 +1197,7 @@ class AudioPlayBack(Extension):
                 return
 
             # Handle episode selection for podcasts
+            episodes = await c.bookshelf_get_podcast_episodes(book) if isPodcast else None
             episode_index = 0  # Default to newest episode
             if isPodcast and episode > 1:
                 episode_index = episode - 1  # Convert 1-based to 0-based
@@ -1212,7 +1207,8 @@ class AudioPlayBack(Extension):
                 item_id=book,
                 # if True, start time will be zero
                 force_restart=startover,
-                episode_index=episode_index
+                episode_index=episode_index,
+                episodes=episodes
             )
 
             self.currentTime = currentTime
@@ -1220,7 +1216,7 @@ class AudioPlayBack(Extension):
 
             # Setup context based on media type
             if isPodcast:
-                await self.setup_podcast_context(book, episode_index)
+                self.setup_podcast_context(episodes, episode_index)
                 # Clear chapter variables for podcasts
                 self.currentChapter = None
                 self.chapterArray = None
@@ -2430,28 +2426,13 @@ class AudioPlayBack(Extension):
 
     # Podcast Functions ---------------------------
 
-    async def setup_podcast_context(self, item_id: str, episode_index: int = 0):
-        """Setup podcast episode context"""
-        try:
-            episodes = await c.bookshelf_get_podcast_episodes(item_id)
-            if not episodes:
-                return False
-
-            self.podcastEpisodes = episodes
-            self.currentEpisodeIndex = episode_index
-            self.totalEpisodes = len(episodes)
-            self.isFirstEpisode = episode_index == 0
-            self.isLastEpisode = episode_index >= len(episodes) - 1
-
-            current_episode = episodes[episode_index]
-            self.currentEpisodeTitle = current_episode.get('title', 'Unknown Episode')
-
-            logger.info(f"Setup podcast context: Episode {episode_index + 1}/{len(episodes)}")
-            return True
-
-        except Exception as e:
-            logger.error(f"Error setting up podcast context: {e}")
-            return False
+    def setup_podcast_context(self, episodes, episode_index):
+        self.podcastEpisodes = episodes
+        self.currentEpisodeIndex = episode_index
+        self.totalEpisodes = len(episodes)
+        self.isFirstEpisode = episode_index == 0
+        self.isLastEpisode = episode_index == len(episodes) - 1
+        self.currentEpisodeTitle = episodes[episode_index].get('title', 'Unknown Episode')
 
     async def move_to_podcast_episode(self, target_index=None, relative_move=None):
         """
@@ -2467,7 +2448,7 @@ class AudioPlayBack(Extension):
             bool: True if successful, False if failed or at episode boundary
         """
         if not self.podcastEpisodes or self.currentEpisodeIndex is None:
-            logger.warning(f"No podcast context available for {direction} episode")
+            logger.warning("No podcast context available")
             return False
 
         # Calculate target index based on input
@@ -2504,6 +2485,22 @@ class AudioPlayBack(Extension):
         logger.info(f"Moving to {operation_desc}: {target_episode.get('title')}")
 
         try:
+            if not target_episode_id:
+                return False
+            session_id = self.sessionID
+            episodes = await c.bookshelf_get_podcast_episodes(self.bookItemID)
+            if self.sessionID != session_id:
+                return False
+            matches = [i for i, episode in enumerate(episodes or [])
+                       if episode.get('id') == target_episode_id]
+            if len(matches) != 1:
+                logger.warning("Selected episode is missing or ambiguous in the updated feed")
+                return False
+            new_index = matches[0]
+            target_episode = episodes[new_index]
+
+            if self.voice_state and self.play_state == 'playing':
+                self.voice_state.stop()
             # Stop current session
             if self.session_update.running:
                 self.session_update.stop()
@@ -2512,13 +2509,10 @@ class AudioPlayBack(Extension):
             # Build session for target episode - respects server position like series books
             audio, currentTime, sessionID, episodeTitle, episodeDuration = await self.build_session(
                 item_id=self.bookItemID,
-                episode_index=new_index
+                episode_index=new_index,
+                episodes=episodes
             )
-
-            # Update episode position
-            self.currentEpisodeIndex = new_index
-            self.isFirstEpisode = self.currentEpisodeIndex == 0
-            self.isLastEpisode = self.currentEpisodeIndex >= len(self.podcastEpisodes) - 1
+            self.setup_podcast_context(episodes, new_index)
 
             # Update audio state
             self.audioObj = audio
@@ -2546,7 +2540,6 @@ class AudioPlayBack(Extension):
                     self.currentChapterTitle = f"Episode {position_in_list}"
 
             # Update episode title
-            self.currentEpisodeTitle = target_episode.get('title', 'Unknown Episode')
 
             # Update cover image (could be episode-specific or podcast-general)
             self.cover_image = await c.bookshelf_cover_image(self.bookItemID)
@@ -2555,7 +2548,7 @@ class AudioPlayBack(Extension):
             return True
 
         except Exception as e:
-            logger.error(f"Error moving to {direction} episode: {e}")
+            logger.error(f"Error moving to {operation_desc}: {e}")
             return False
 
     # Component Callbacks Functions------------------
@@ -2932,7 +2925,7 @@ class AudioPlayBack(Extension):
                         display_name = f"Episode {target_index + 1}: {target_name}"
 
             # Stop current playback
-            if self.voice_state and self.play_state == 'playing':
+            if media_type == 'series' and self.voice_state and self.play_state == 'playing':
                 self.voice_state.stop()
 
             # Move to selected media
@@ -3199,10 +3192,6 @@ class AudioPlayBack(Extension):
 
         await ctx.defer(edit_origin=True)
 
-        # Stop current playback
-        if self.play_state == 'playing':
-            self.voice_state.stop()
-
         # Move to next episode
         success = await self.move_to_podcast_episode(relative_move=1)
 
@@ -3228,10 +3217,6 @@ class AudioPlayBack(Extension):
             return
 
         await ctx.defer(edit_origin=True)
-
-        # Stop current playback
-        if self.play_state == 'playing':
-            self.voice_state.stop()
 
         # Move to previous episode
         success = await self.move_to_podcast_episode(relative_move=-1)
@@ -3540,7 +3525,9 @@ class AudioPlayBack(Extension):
         # Use unified session builder
         audio, actual_start_time, session_id, book_title, book_duration = await self.build_session(
             item_id=self.bookItemID,
-            start_time=self.nextTime
+            start_time=self.nextTime,
+            episode_index=self.currentEpisodeIndex if self.isPodcast else 0,
+            episodes=self.podcastEpisodes if self.isPodcast else None
         )
 
         # Send manual session sync
