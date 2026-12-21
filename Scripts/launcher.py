@@ -11,6 +11,7 @@ import sys
 import signal
 import threading
 from multiprocessing import Process
+from multiprocessing.connection import wait
 
 # Setup logging
 logging.basicConfig(
@@ -40,6 +41,32 @@ def run_bot():
     runpy.run_path('main.py', run_name='__main__')
 
 
+def run_service(target):
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    target()
+
+
+def stop_services(processes):
+    unreaped = []
+    for process in processes:
+        if process.pid is not None and process.is_alive():
+            process.terminate()
+    for process in processes:
+        if process.pid is None:
+            continue
+        process.join(timeout=5)
+        if process.is_alive():
+            logger.warning("Killing service %s after shutdown timeout", process.name)
+            process.kill()
+            process.join(timeout=5)
+        if process.is_alive():
+            logger.error("Service %s could not be reaped", process.name)
+            unreaped.append(process.name)
+    if unreaped:
+        raise RuntimeError("Could not stop services: " + ", ".join(unreaped))
+
+
 def main_launcher():
     """Main launcher that coordinates both services"""
     webui_enabled = os.getenv("WEBUI_ENABLED", "true").lower() in ("1", "true", "yes")
@@ -51,46 +78,42 @@ def main_launcher():
     logger.info("   BOOKSHELF TRAVELLER LAUNCHER")
     logger.info("=" * 60)
     
-    if webui_enabled:
-        logger.info("🌐 Web UI: ENABLED")
-        webui_process = Process(target=run_webui, name="WebUI")
-        webui_process.start()
-        processes.append(webui_process)
-    else:
-        logger.info("🌐 Web UI: DISABLED")
-    
-    if bot_enabled:
-        logger.info("🤖 Discord Bot: ENABLED")
-        # Run bot in main process for better signal handling
-        if webui_enabled:
-            bot_process = Process(target=run_bot, name="Bot")
-            bot_process.start()
-            processes.append(bot_process)
-        else:
-            run_bot()
-    else:
-        logger.info("🤖 Discord Bot: DISABLED")
-    
-    logger.info("=" * 60)
-    
-    # Handle graceful shutdown
     def shutdown_handler(signum, frame):
         logger.info("Received shutdown signal, stopping services...")
-        for p in processes:
-            if p.is_alive():
-                p.terminate()
-                p.join(timeout=5)
-        sys.exit(0)
-    
-    signal.signal(signal.SIGINT, shutdown_handler)
-    signal.signal(signal.SIGTERM, shutdown_handler)
-    
-    # Wait for processes
+        raise SystemExit(0)
+
+    previous_handlers = {
+        sig: signal.signal(sig, shutdown_handler)
+        for sig in (signal.SIGINT, signal.SIGTERM)
+    }
     try:
-        for p in processes:
-            p.join()
+        for enabled, target, name in (
+            (webui_enabled, run_webui, "WebUI"),
+            (bot_enabled, run_bot, "Bot"),
+        ):
+            logger.info("%s: %s", name, "ENABLED" if enabled else "DISABLED")
+            if enabled:
+                process = Process(target=run_service, args=(target,), name=name)
+                processes.append(process)
+                process.start()
+        if processes:
+            ready = wait([process.sentinel for process in processes])
+            for process in processes:
+                if process.sentinel in ready:
+                    process.join()
+                    logger.error("Service %s exited unexpectedly with code %s",
+                                 process.name, process.exitcode)
+                    raise SystemExit(process.exitcode if process.exitcode > 0 else 1)
     except KeyboardInterrupt:
         shutdown_handler(None, None)
+    finally:
+        for sig in previous_handlers:
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            stop_services(processes)
+        finally:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
 
 
 if __name__ == "__main__":
