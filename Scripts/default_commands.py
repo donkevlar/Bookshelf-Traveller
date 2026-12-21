@@ -876,7 +876,7 @@ class PrimaryCommands(Extension):
                                 choices.append({"name": f"{subtitle}", "value": f"{book_id}"})
 
                 # Add progress indicators
-                choices, timed_out = await self.add_progress_indicators(choices)
+                choices, timed_out = await add_progress_indicators(choices)
                 if timed_out:
                     logger.warning("Autocomplete progress check timed out for search results")
 
