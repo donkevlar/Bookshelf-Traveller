@@ -494,8 +494,6 @@ class SubscriptionTask(Extension):
         self.TaskChannelID = None
         self.ServerNickName = ''
         self.embedColor = None
-        self.admin_token = None
-        self.previous_token = None
         self.bot.admin_token = None
 
     async def get_server_name_db(self, discord_id: int = 0, task: str = "new-book-check") -> str:
@@ -767,9 +765,6 @@ class SubscriptionTask(Extension):
             logger.debug(f"Another instance is already running {task_name}, skipping...")
             return
 
-        previous_token = os.getenv("bookshelfToken")
-        self.previous_token = previous_token
-
         try:
             logger.info("Initializing new-book-check task!")
 
@@ -783,82 +778,81 @@ class SubscriptionTask(Extension):
             if not self.ServerNickName:
                 await self.get_server_name_db()
 
-            logger.debug(f"Search result: {search_result}")
+            logger.debug("Found %s new-book tasks", len(search_result))
 
             for result in search_result:
-                channel_id = int(result[1])
-                self.admin_token = result[3]
-                if len(result) > 4 and result[4]:
-                    self.ServerNickName = result[4]
+                with c.bookshelf_token_context(result[3]):
+                    channel_id = int(result[1])
+                    if len(result) > 4 and result[4]:
+                        self.ServerNickName = result[4]
 
-                logger.debug(f"Applying active admin token ({len(self.admin_token)} chars)")
-                os.environ["bookshelfToken"] = self.admin_token
+                    logger.debug(f"Applying active admin token ({len(result[3])} chars)")
 
-                # --- Fetch list of new books
-                new_titles = await newBookList()
-                if not new_titles:
-                    logger.info(f"No new books found for channel {channel_id}")
-                    continue
+                    # --- Fetch list of new books
+                    new_titles = await newBookList()
+                    if not new_titles:
+                        logger.info(f"No new books found for channel {channel_id}")
+                        continue
 
-                if len(new_titles) > 10:
-                    logger.warning("Found more than 10 titles")
+                    if len(new_titles) > 10:
+                        logger.warning("Found more than 10 titles")
 
-                # --- Generate embeds (must match titles)
-                embeds = await self.NewBookCheckEmbed(enable_notifications=True, items_added=new_titles)
-                if not embeds:
-                    logger.warning("New books exist but no embeds were generated.")
-                    continue
+                    # --- Generate embeds (must match titles)
+                    embeds = await self.NewBookCheckEmbed(enable_notifications=True, items_added=new_titles)
+                    if not embeds:
+                        logger.warning("New books exist but no embeds were generated.")
+                        continue
 
-                # Assert correct alignment
-                if len(new_titles) != len(embeds):
-                    logger.error("Mismatch between new_titles and embeds. Duplicate prevention disabled for this run.")
-                    continue
+                    # Assert correct alignment
+                    if len(new_titles) != len(embeds):
+                        logger.error("Mismatch between new_titles and embeds. Duplicate prevention disabled for this run.")
+                        continue
 
-                # --- Fetch the channel
-                channel_query = await self.bot.fetch_channel(channel_id=channel_id, force=True)
-                if not channel_query:
-                    logger.warning(f"Could not fetch channel {channel_id}")
-                    continue
+                    # --- Fetch the channel
+                    channel_query = await self.bot.fetch_channel(channel_id=channel_id, force=True)
+                    if not channel_query:
+                        logger.warning(f"Could not fetch channel {channel_id}")
+                        continue
 
-                logger.debug(f"Found Channel: {channel_id}")
-                logger.debug(f"Attempting to send messages to channel: {channel_id}")
+                    logger.debug(f"Found Channel: {channel_id}")
+                    logger.debug(f"Attempting to send messages to channel: {channel_id}")
 
-                # ==========================
-                #   DEDUP FIX STARTS HERE
-                # ==========================
+                    # ==========================
+                    #   DEDUP FIX STARTS HERE
+                    # ==========================
 
-                books_to_send = []
-                embeds_to_send = []
+                    books_to_send = []
+                    embeds_to_send = []
 
-                for idx, item in enumerate(new_titles):
-                    book_id = item.get("id")
+                    for idx, item in enumerate(new_titles):
+                        book_id = item.get("id")
 
-                    already_sent = await has_message_been_sent(channel_id, book_id, "new-book")
+                        already_sent = await has_message_been_sent(channel_id, book_id, "new-book")
 
-                    if not already_sent:
-                        books_to_send.append(book_id)
-                        embeds_to_send.append(embeds[idx])
+                        if not already_sent:
+                            books_to_send.append(book_id)
+                            embeds_to_send.append(embeds[idx])
+                        else:
+                            logger.debug(f"Skipping duplicate for book {book_id} in channel {channel_id}")
+
+                    if not books_to_send:
+                        logger.info(f"All new books already sent for channel {channel_id}")
+                        continue
+
+                    # --- Send notifications
+                    if len(embeds_to_send) < 10:
+                        msg = await channel_query.send(content="New books have been added to your library!")
+                        await msg.edit(embeds=embeds_to_send)
                     else:
-                        logger.debug(f"Skipping duplicate for book {book_id} in channel {channel_id}")
+                        await channel_query.send(content="New books have been added to your library!")
+                        for embed in embeds_to_send:
+                            await channel_query.send(embed=embed)
 
-                if not books_to_send:
-                    logger.info(f"All new books already sent for channel {channel_id}")
-                    continue
+                    logger.info(f"Sent {len(embeds_to_send)} new book notifications to channel {channel_id}")
 
-                # --- Send notifications
-                if len(embeds_to_send) < 10:
-                    msg = await channel_query.send(content="New books have been added to your library!")
-                    await msg.edit(embeds=embeds_to_send)
-                else:
-                    await channel_query.send(content="New books have been added to your library!")
-                    for embed in embeds_to_send:
-                        await channel_query.send(embed=embed)
-
-                logger.info(f"Sent {len(embeds_to_send)} new book notifications to channel {channel_id}")
-
-                # Mark books as sent **after** successful send
-                for book_id in books_to_send:
-                    await mark_message_as_sent(channel_id, book_id, "new-book")
+                    # Mark books as sent **after** successful send
+                    for book_id in books_to_send:
+                        await mark_message_as_sent(channel_id, book_id, "new-book")
 
             logger.info("Successfully completed new-book-check task!")
 
@@ -866,15 +860,6 @@ class SubscriptionTask(Extension):
             logger.error(f"Error in newBookTask: {e}", exc_info=True)
 
         finally:
-            # Restore token
-            if previous_token is not None:
-                os.environ["bookshelfToken"] = previous_token
-                logger.debug(f"Restored previous bookshelfToken ({len(previous_token)} chars)")
-            else:
-                os.environ.pop("bookshelfToken", None)
-                logger.debug("Restored empty bookshelfToken")
-            self.previous_token = None
-            self.admin_token = None
             await release_task_lock(task_name)
             logger.debug(f"Released lock for {task_name}")
 
@@ -894,80 +879,68 @@ class SubscriptionTask(Extension):
             search_result = await search_task_db(task='finished-book-check')
 
             if search_result:
-                self.previous_token = os.getenv('bookshelfToken')
-
                 for result in search_result:
-                    channel_id = int(result[1])
-                    logger.info(f'Channel ID: {channel_id}')
-                    self.admin_token = result[3]
-                    if len(result) > 4 and result[4]:
-                        self.ServerNickName = result[4]
-                    logger.debug(f"Applying active admin token ({len(self.admin_token)} chars)")
-                    os.environ['bookshelfToken'] = self.admin_token
+                    with c.bookshelf_token_context(result[3]):
+                        channel_id = int(result[1])
+                        logger.info(f'Channel ID: {channel_id}')
+                        if len(result) > 4 and result[4]:
+                            self.ServerNickName = result[4]
+                        logger.debug(f"Applying active admin token ({len(result[3])} chars)")
 
-                    # Fetch finished books
-                    book_list = await self.getFinishedBooks()
-                    if not book_list:
-                        logger.info('No finished books found for this channel.')
-                        continue
+                        # Fetch finished books
+                        book_list = await self.getFinishedBooks()
+                        if not book_list:
+                            logger.info('No finished books found for this channel.')
+                            continue
 
-                    embeds = await self.FinishedBookEmbeds(book_list)
-                    if not embeds:
-                        logger.warning("No embeds created despite having finished books")
-                        continue
+                        embeds = await self.FinishedBookEmbeds(book_list)
+                        if not embeds:
+                            logger.warning("No embeds created despite having finished books")
+                            continue
 
-                    channel_query = await self.bot.fetch_channel(channel_id=channel_id, force=True)
-                    if not channel_query:
-                        logger.warning(f"Could not fetch channel {channel_id}")
-                        continue
+                        channel_query = await self.bot.fetch_channel(channel_id=channel_id, force=True)
+                        if not channel_query:
+                            logger.warning(f"Could not fetch channel {channel_id}")
+                            continue
 
-                    logger.debug(f"Found Channel: {channel_id}")
-                    logger.debug(f"Bot will now attempt to send a message to channel id: {channel_id}")
+                        logger.debug(f"Found Channel: {channel_id}")
+                        logger.debug(f"Bot will now attempt to send a message to channel id: {channel_id}")
 
-                    # Check message tracking to prevent duplicate notifications
-                    books_to_send = []
-                    for idx, item in enumerate(book_list):
-                        book_id = item.get('libraryItemId')
-                        already_sent = await has_message_been_sent(channel_id, book_id, 'finished-book')
+                        # Check message tracking to prevent duplicate notifications
+                        books_to_send = []
+                        for idx, item in enumerate(book_list):
+                            book_id = item.get('libraryItemId')
+                            already_sent = await has_message_been_sent(channel_id, book_id, 'finished-book')
 
-                        if not already_sent:
-                            books_to_send.append(idx)
+                            if not already_sent:
+                                books_to_send.append(idx)
+                            else:
+                                logger.debug(
+                                    f"Skipping duplicate message for finished book {book_id} in channel {channel_id}")
+
+                        # Send only unsent finished book notifications
+                        if books_to_send:
+                            embeds_to_send = [embeds[i] for i in books_to_send if i < len(embeds)]
+
+                            if len(embeds_to_send) < 10:
+                                msg = await channel_query.send(
+                                    content="These books have been recently finished in your library!")
+                                await msg.edit(embeds=embeds_to_send)
+                            else:
+                                await channel_query.send(
+                                    content="These books have been recently finished in your library!")
+                                for embed in embeds_to_send:
+                                    await channel_query.send(embed=embed)
+
+                            for idx in books_to_send:
+                                if idx < len(embeds):
+                                    await mark_message_as_sent(
+                                        channel_id, book_list[idx].get('libraryItemId'), 'finished-book')
+
+                            logger.info(f"Sent {len(embeds_to_send)} finished book notifications to channel {channel_id}")
                         else:
-                            logger.debug(
-                                f"Skipping duplicate message for finished book {book_id} in channel {channel_id}")
+                            logger.info(f"All finished books already sent to channel {channel_id}, skipping message")
 
-                    # Send only unsent finished book notifications
-                    if books_to_send:
-                        embeds_to_send = [embeds[i] for i in books_to_send if i < len(embeds)]
-
-                        if len(embeds_to_send) < 10:
-                            msg = await channel_query.send(
-                                content="These books have been recently finished in your library!")
-                            await msg.edit(embeds=embeds_to_send)
-                        else:
-                            await channel_query.send(
-                                content="These books have been recently finished in your library!")
-                            for embed in embeds_to_send:
-                                await channel_query.send(embed=embed)
-
-                        for idx in books_to_send:
-                            if idx < len(embeds):
-                                await mark_message_as_sent(
-                                    channel_id, book_list[idx].get('libraryItemId'), 'finished-book')
-
-                        logger.info(f"Sent {len(embeds_to_send)} finished book notifications to channel {channel_id}")
-                    else:
-                        logger.info(f"All finished books already sent to channel {channel_id}, skipping message")
-
-                # Reset Vars - moved outside the loop with None check
-                if self.previous_token is not None:
-                    os.environ['bookshelfToken'] = self.previous_token
-                    logger.debug(f'Restored previous bookshelfToken ({len(self.previous_token)} chars)')
-                else:
-                    logger.warning("Previous token was None, skipping token restoration")
-
-                self.previous_token = None
-                self.admin_token = None
                 logger.info("Successfully completed finished-book-check task!")
 
             else:

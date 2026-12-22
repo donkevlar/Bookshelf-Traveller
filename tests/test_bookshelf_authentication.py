@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import sys
@@ -37,6 +38,72 @@ class TestBookshelfAuthentication(unittest.IsolatedAsyncioTestCase):
     def new_client(self, *args, **kwargs):
         kwargs['transport'] = self.transport
         return self.client_type(*args, **kwargs)
+
+    async def test_invalid_scoped_token_never_uses_the_default_credential(self):
+        for token in (None, 7, b'bytes-token'):
+            with self.subTest(token=token):
+                with self.assertRaises(TypeError):
+                    with bookshelfAPI.bookshelf_token_context(token):
+                        await bookshelfAPI.bookshelf_conn('/libraries', GET=True)
+        self.assertEqual(self.requests, [])
+        await bookshelfAPI.bookshelf_conn('/libraries', GET=True)
+        self.assertEqual(self.requests[-1].headers['Authorization'],
+                         'Bearer fixture-token-not-a-secret')
+
+    async def test_invalid_nested_token_preserves_the_selected_credential(self):
+        with bookshelfAPI.bookshelf_token_context('outer-synthetic'):
+            with self.assertRaises(TypeError):
+                with bookshelfAPI.bookshelf_token_context(None):
+                    await bookshelfAPI.bookshelf_conn('/libraries', GET=True)
+            self.assertEqual(self.requests, [])
+            await bookshelfAPI.bookshelf_conn('/libraries', GET=True)
+        self.assertEqual(self.requests[-1].headers['Authorization'],
+                         'Bearer outer-synthetic')
+
+    async def test_empty_scoped_token_does_not_use_the_default_credential(self):
+        with bookshelfAPI.bookshelf_token_context(''):
+            await bookshelfAPI.bookshelf_conn('/libraries', GET=True)
+        self.assertNotIn('Authorization', self.requests[-1].headers)
+
+    async def test_nested_token_scope_restores_credentials_after_exception(self):
+        with bookshelfAPI.bookshelf_token_context('outer-synthetic'):
+            await bookshelfAPI.bookshelf_conn('/libraries', GET=True)
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                with bookshelfAPI.bookshelf_token_context('inner-synthetic'):
+                    await bookshelfAPI.bookshelf_conn('/libraries', GET=True)
+                    raise RuntimeError('interrupted')
+            await bookshelfAPI.bookshelf_conn('/libraries', GET=True)
+        await bookshelfAPI.bookshelf_conn('/libraries', GET=True)
+        self.assertEqual([r.headers.get('Authorization') for r in self.requests], [
+            'Bearer outer-synthetic', 'Bearer inner-synthetic',
+            'Bearer outer-synthetic', 'Bearer fixture-token-not-a-secret',
+        ])
+
+
+    async def test_cancelled_token_scope_restores_default_in_the_same_task(self):
+        entered = asyncio.Event()
+
+        async def selected_request():
+            try:
+                with bookshelfAPI.bookshelf_token_context('cancelled-synthetic'):
+                    await bookshelfAPI.bookshelf_conn('/libraries', GET=True)
+                    entered.set()
+                    await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await bookshelfAPI.bookshelf_conn('/libraries', GET=True)
+                raise
+
+        pending = asyncio.create_task(selected_request())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+        finally:
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+        self.assertEqual([r.headers.get('Authorization') for r in self.requests], [
+            'Bearer cancelled-synthetic', 'Bearer fixture-token-not-a-secret',
+        ])
+
 
     async def test_bearer_authentication_does_not_appear_in_url(self):
         response = await bookshelfAPI.bookshelf_conn('libraries', GET=True, params='limit=2')

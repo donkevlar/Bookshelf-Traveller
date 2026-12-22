@@ -1,4 +1,6 @@
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import csv
 import logging
 import os
@@ -39,6 +41,25 @@ HTTPX_TIMEOUT = Timeout(
     write=HTTPX_TIMEOUT_WRITE,
     pool=HTTPX_TIMEOUT_POOL
 )
+
+
+_selected_api_token = ContextVar('bookshelf_api_token', default=None)
+
+
+def _bookshelf_token():
+    selected = _selected_api_token.get()
+    return os.environ.get('bookshelfToken') if selected is None else selected
+
+
+@contextmanager
+def bookshelf_token_context(token):
+    if not isinstance(token, str):
+        raise TypeError("API token must be a string")
+    previous = _selected_api_token.set(token)
+    try:
+        yield
+    finally:
+        _selected_api_token.reset(previous)
 
 
 def _bookshelf_ca_file() -> str:
@@ -112,7 +133,7 @@ async def bookshelf_conn(endpoint: str, Headers=None, Data=None, Token=True, GET
     """
     bookshelfURL = (os.environ.get("bookshelfURL") or SERVER_URL or "").rstrip("/")
     API_URL = bookshelfURL + "/api" if not bookshelfURL.endswith("/api") else bookshelfURL
-    bookshelfToken = os.environ.get("bookshelfToken", "")
+    bookshelfToken = _bookshelf_token() or ""
 
     req_headers = dict(Headers) if Headers is not None else {}
     if Token and bookshelfToken and "Authorization" not in req_headers:
@@ -398,7 +419,7 @@ async def bookshelf_listening_stats():
     Gets the 10 most recent sessions for the logged in ABS user.
     :return: formatted_session_info, data
     """
-    bookshelfToken = os.environ.get("bookshelfToken")
+    bookshelfToken = _bookshelf_token()
     endpoint = "/me/listening-stats"
     formatted_sessions = []
 
@@ -933,7 +954,7 @@ async def bookshelf_create_user(username: str, password, user_type: str, email=N
 
 
 async def bookshelf_library_csv(library_id: str, file_name='books.csv'):
-    bookshelfToken = os.getenv('bookshelfToken')
+    bookshelfToken = _bookshelf_token()
     endpoint = f'/libraries/{library_id}'
     headers = {'Authorization': f'Bearer {bookshelfToken}'}
     params = '?sort=media.metadata.authorName'
@@ -969,7 +990,7 @@ async def bookshelf_cover_image(item_id: str):
     else:
         bookshelfURL = os.environ.get("bookshelfURL")
     defaultAPIURL = bookshelfURL + '/api'
-    bookshelfToken = os.environ.get("bookshelfToken")
+    bookshelfToken = _bookshelf_token()
     tokenInsert = "?token=" + bookshelfToken
 
     # Generates Cover Link
@@ -1317,7 +1338,7 @@ async def bookshelf_audio_obj(item_id: str, episode_index: int = 0, episodes=Non
              For podcasts: (audio_tracks, currentTime, session_id, title, duration, episode_id, episode_info)
     """
     bookshelfURL = os.environ.get("bookshelfURL", "")
-    bookshelfToken = os.environ.get("bookshelfToken", "")
+    bookshelfToken = _bookshelf_token() or ""
 
     if not bookshelfURL or not bookshelfToken:
         logger.error("Missing Bookshelf URL or Token in environment variables.")
@@ -1619,7 +1640,7 @@ async def bookshelf_search_books(title: str, provider=DEFAULT_PROVIDER, author='
     :returns: data -> item object from ABS api.
     """
     endpoint = '/search/books'
-    bookshelfToken = os.environ.get("bookshelfToken")
+    bookshelfToken = _bookshelf_token()
     bookshelfURL = os.getenv('bookshelfURL')
     bookshelfURL = bookshelfURL + "/api" + endpoint
 
