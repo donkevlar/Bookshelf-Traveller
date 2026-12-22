@@ -105,6 +105,13 @@ class TestBookshelfAuthentication(unittest.IsolatedAsyncioTestCase):
         ])
 
 
+    async def test_cover_urls_omit_server_credentials(self):
+        for image_url in ('', 'https://covers.invalid/books/'):
+            with self.subTest(image_url=image_url), patch.object(bookshelfAPI, 'optional_image_url', image_url):
+                url = await bookshelfAPI.bookshelf_cover_image('book-id')
+                base_url = image_url.rstrip('/') or 'http://fixture.invalid'
+                self.assertEqual(url, f'{base_url}/api/items/book-id/cover')
+
     async def test_bearer_authentication_does_not_appear_in_url(self):
         response = await bookshelfAPI.bookshelf_conn('libraries', GET=True, params='limit=2')
         self.assertEqual(response.status_code, 200)

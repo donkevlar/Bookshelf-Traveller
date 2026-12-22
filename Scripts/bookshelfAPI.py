@@ -981,23 +981,9 @@ async def bookshelf_library_csv(library_id: str, file_name='books.csv'):
 
 
 async def bookshelf_cover_image(item_id: str):
-    """
-    :param item_id:
-    :return: cover link
-    """
-    if optional_image_url != '':
-        bookshelfURL = optional_image_url
-    else:
-        bookshelfURL = os.environ.get("bookshelfURL")
-    defaultAPIURL = bookshelfURL + '/api'
-    bookshelfToken = _bookshelf_token()
-    tokenInsert = "?token=" + bookshelfToken
-
-    # Generates Cover Link
-    endpoint = f"/items/{item_id}/cover"
-    link = f"{defaultAPIURL}{endpoint}{tokenInsert}"
-
-    return link
+    """Return the public cover URL for a Discord embed."""
+    base_url = optional_image_url or os.environ["bookshelfURL"]
+    return f"{base_url.rstrip('/')}/api/items/{item_id}/cover"
 
 
 async def bookshelf_all_library_items(library_id, params=''):
