@@ -1,4 +1,5 @@
 # Scripts/voice_adapter.py
+import asyncio
 import discord
 import logging
 import threading
@@ -84,9 +85,9 @@ class VoiceAdapter:
 
         self._task(_do_disconnect())
 
-    def wait_connected(self, guild_id: int, timeout: float = 10.0) -> bool:
+    async def wait_connected(self, guild_id: int, timeout: float = 10.0) -> bool:
         ev = self.connected_events.setdefault(guild_id, threading.Event())
-        return ev.wait(timeout)
+        return await asyncio.to_thread(ev.wait, timeout)
 
     def play(self, guild_id: int, source: discord.AudioSource, on_end=None):
         callback = on_end if on_end is not None else getattr(source, "_on_end", None)
