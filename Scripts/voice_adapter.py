@@ -67,8 +67,12 @@ class VoiceAdapter:
         self._task(_do_connect())
 
     def disconnect(self, guild_id: int):
+        vc = self.voice_clients.get(guild_id)
+
         async def _do_disconnect():
-            vc = self.voice_clients.pop(guild_id, None)
+            if vc is None or self.voice_clients.get(guild_id) is not vc:
+                return
+            self.voice_clients.pop(guild_id)
             ev = self.connected_events.get(guild_id)
             if ev:
                 ev.clear()
@@ -134,9 +138,10 @@ class VoiceAdapter:
         self._call(_do)
 
     def stop(self, guild_id: int):
+        vc = self.voice_clients.get(guild_id)
+
         def _do():
-            vc = self.voice_clients.get(guild_id)
-            if vc:
+            if vc is not None and self.voice_clients.get(guild_id) is vc:
                 vc.stop()
 
         self._call(_do)

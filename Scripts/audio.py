@@ -74,6 +74,7 @@ class AudioPlayBack(Extension):
         self.audioTracks = []
         self.currentTrackIndex = 0
         self._playback_generation = 0
+        self._pause_generation = 0
         self._advancing_track = False
         self._bot_loop = None
         self.active_guild_id = None       # already exists, keep it
@@ -520,8 +521,31 @@ class AudioPlayBack(Extension):
             logger.error(f"Unhandled error in session_update task: {e}")
             # Don't stop the task on errors, let it continue for the next interval
 
-    async def cleanup_session(self, reason="unknown"):
+    def _session_snapshot(self):
+        return (self.sessionID, self.audio_message, getattr(self, 'voice_state', None),
+                getattr(self, 'audioObj', None))
+
+    def _session_matches(self, session, state=None, *, pause_generation=None):
+        current = self._session_snapshot()
+        return (current[0] == session[0]
+                and all(observed is captured for observed, captured in zip(current[1:], session[1:]))
+                and (state is None or self.play_state == state)
+                and (pause_generation is None or self._pause_generation == pause_generation))
+
+    async def cleanup_session(self, reason="unknown", *, expected_session=None, expected_state=None,
+                              expected_pause_generation=None):
         """Cleanup method that handles all session ending scenarios"""
+        session = expected_session if expected_session is not None else self._session_snapshot()
+
+        def still_current():
+            return self._session_matches(session, expected_state,
+                                         pause_generation=expected_pause_generation)
+
+        if not still_current():
+            return False
+        voice_state = getattr(self, 'voice_state', None)
+        audio_source = getattr(self, 'audioObj', None)
+        guild_id = getattr(self, 'active_guild_id', None)
         logger.info(f"Cleaning up session - {reason}")
 
         # Update the announcement card if it exists 
@@ -565,6 +589,9 @@ class AudioPlayBack(Extension):
             except Exception as e:
                 logger.debug(f"Error updating announcement card: {e}")
 
+        if not still_current():
+            return False
+
         # Stop tasks
         if self.session_update.running:
             self.session_update.stop()
@@ -580,40 +607,44 @@ class AudioPlayBack(Extension):
         self._advancing_track = False
 
         try:
-            if getattr(self, "voice_state", None):
-                self.voice_state.stop()
+            if voice_state:
+                voice_state.stop()
                 logger.debug("Stopped voice playback")
         except Exception as e:
             logger.debug(f"Error stopping voice playback: {e}")
 
         # Clean up audio object
         try:
-            if hasattr(self, 'audioObj') and self.audioObj:
-                self.audioObj.cleanup()
+            if audio_source:
+                audio_source.cleanup()
                 logger.debug("Cleaned up audio object")
         except Exception as e:
             logger.debug(f"Error cleaning audio object: {e}")
 
         # Disconnect from voice channel
         try:
-            if getattr(self, "voice_state", None):
-                await self.voice_state.disconnect()
+            if voice_state:
+                await voice_state.disconnect()
                 logger.debug("Disconnected from voice channel")
-            elif getattr(self, "active_guild_id", None):
-                self.voice_adapter.disconnect(self.active_guild_id)
+            elif guild_id:
+                self.voice_adapter.disconnect(guild_id)
                 logger.debug("Disconnected from voice channel via voice_adapter")
         except Exception as e:
             logger.debug(f"Error disconnecting from voice: {e}")
 
-        self.voice_state = None
+        if not still_current():
+            return False
 
         # Close ABS session and all sessions
-        if hasattr(self, 'sessionID') and self.sessionID:
+        if session[0]:
             try:
-                await c.bookshelf_close_session(self.sessionID)
-                logger.debug(f"Closed ABS session: {self.sessionID}")
+                await c.bookshelf_close_session(session[0])
+                logger.debug(f"Closed ABS session: {session[0]}")
             except Exception as e:
                 logger.debug(f"Error closing ABS session: {e}")
+
+        if not still_current():
+            return False
 
         # Clear bot presence
         try:
@@ -622,6 +653,9 @@ class AudioPlayBack(Extension):
                 logger.debug("Cleared bot presence")
         except Exception as e:
             logger.debug(f"Error clearing presence: {e}")
+
+        if not still_current():
+            return False
 
         # Reset all state variables
         try:
@@ -683,50 +717,43 @@ class AudioPlayBack(Extension):
         except Exception as e:
             logger.error(f"Error resetting state variables: {e}")
 
-        # Clear presence
-        try:
-            await self.client.change_presence(activity=None)
-        except:
-            pass
+        return True
+
+    def _start_inactivity_timer(self):
+        self._pause_generation += 1
+        self.auto_kill_session.restart(self._pause_generation)
 
     @Task.create(trigger=IntervalTrigger(minutes=4))
-    async def auto_kill_session(self):
+    async def auto_kill_session(self, pause_generation=None):
+        if pause_generation is None:
+            pause_generation = self._pause_generation
+        if pause_generation != self._pause_generation:
+            return
         if self.play_state == 'paused' and self.audio_message is not None:
             logger.warning("Auto kill session task active! Playback was paused, verifying if session should be active.")
-            voice_state = self.bot.get_bot_voice_state(self.active_guild_id)
+            paused_session = self._session_snapshot()
+            paused_title = self.bookTitle
             channel = await self.bot.fetch_channel(self.current_channel)
+            if not self._session_matches(paused_session, 'paused', pause_generation=pause_generation):
+                return
 
             chan_msg = await channel.send(
-                f"Current playback of **{self.bookTitle}** will be stopped in **60 seconds** if no activity occurs.")
-            await asyncio.sleep(60)
+                f"Current playback of **{paused_title}** will be stopped in **60 seconds** if no activity occurs.")
+            if self._session_matches(paused_session, 'paused', pause_generation=pause_generation):
+                await asyncio.sleep(60)
 
-            if channel and voice_state and self.play_state == 'paused':
+            if self._session_matches(paused_session, 'paused', pause_generation=pause_generation):
                 await chan_msg.edit(
-                    content=f'Current playback of **{self.bookTitle}** has been stopped due to inactivity.')
-                await voice_state.stop()
-                await voice_state.disconnect()
-                await c.bookshelf_close_session(self.sessionID)
-                logger.warning("audio session deleted due to timeout.")
-
-                # Reset Vars and close out loops
-                self.current_channel = None
-                self.play_state = 'stopped'
-                self.audio_message = None
-                self.activeSessions -= 1
-                self.sessionOwner = None
-                self.audioObj.cleanup()  # NOQA
-                self.announcement_message = None
-                self.context_voice_channel = None
-
-                if self.session_update.running:
-                    self.session_update.stop()
-
-            else:
-                logger.debug("Session resumed, aborting task and deleting message!")
-                await chan_msg.delete()
-
-            # End loop
-            self.auto_kill_session.stop()
+                    content=f'Current playback of **{paused_title}** has been stopped due to inactivity.')
+                if await self.cleanup_session('inactivity timeout', expected_session=paused_session,
+                                              expected_state='paused',
+                                              expected_pause_generation=pause_generation):
+                    return
+            logger.debug("Session resumed or replaced, deleting inactivity warning")
+            await chan_msg.delete()
+            if (self._session_matches(paused_session, pause_generation=pause_generation)
+                    and self.play_state != 'paused'):
+                self.auto_kill_session.stop()
 
     async def restart_media_from_beginning(self):
         """
@@ -1442,7 +1469,7 @@ class AudioPlayBack(Extension):
             # Stop Any Tasks Running and start autokill task
             if self.session_update.running:
                 self.session_update.stop()
-            self.auto_kill_session.start()
+            self._start_inactivity_timer()
         else:
             await ctx.send(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
 
@@ -2982,7 +3009,7 @@ class AudioPlayBack(Extension):
             self.session_update.stop()
             logger.warning("Auto session kill task running... Checking for inactive session in 5 minutes!")
 
-            self.auto_kill_session.start()
+            self._start_inactivity_timer()
 
             await self.update_callback_embed(ctx, update_buttons=True)
 
