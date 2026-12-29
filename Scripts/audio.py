@@ -366,10 +366,13 @@ class AudioPlayBack(Extension):
 
             return  # Exit this iteration, but task keeps running
 
-        # Don't sync until FFmpeg is actually streaming
+        # A player can remain active while Discord reconnects.
+        vc = self.voice_adapter.voice_clients.get(self.active_guild_id)
+        if not vc or not vc.is_connected():
+            return
+
         if not self.stream_started:
-            vc = self.voice_adapter.voice_clients.get(self.active_guild_id)
-            if vc and vc.is_playing():
+            if vc.is_playing():
                 self.stream_started = True
                 logger.info("🎵 Playback confirmed (discord.py)")
             else:
@@ -379,8 +382,7 @@ class AudioPlayBack(Extension):
         # A multi-file book ends one FFmpeg source per Audiobookshelf track.
         # Advance before syncing so server progress does not keep moving while
         # Discord is silent between files.
-        vc = self.voice_adapter.voice_clients.get(self.active_guild_id)
-        if self.play_state == 'playing' and vc and vc.is_connected() and not vc.is_playing() and not vc.is_paused():
+        if self.play_state == 'playing' and not vc.is_playing() and not vc.is_paused():
             if await self._advance_to_next_track():
                 return
             if self.bookDuration and self.currentTime < self.bookDuration - 1:
