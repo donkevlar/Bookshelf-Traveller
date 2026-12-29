@@ -2567,7 +2567,7 @@ async def cover_proxy(item_id: str):
     if not server_url or not item_id:
         raise HTTPException(status_code=400, detail="Missing server URL or item ID")
 
-    url = f"{server_url}/api/items/{item_id}/cover?token={token}"
+    url = f"{server_url}/api/items/{item_id}/cover"
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
         async with httpx.AsyncClient(timeout=10, verify=c._bookshelf_httpx_verify()) as client:

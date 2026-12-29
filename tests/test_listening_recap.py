@@ -317,11 +317,9 @@ class TestWebUIRecapEndpoints(unittest.TestCase):
             self.assertEqual(data["timeFormatted"]["display"], "1h 0m")
             self.assertEqual(data["streak"], 1)
 
+    @patch.dict(os.environ, {"bookshelfURL": "http://localhost:13378", "bookshelfToken": "mock_token"})
     @patch("httpx.AsyncClient.get")
     def test_cover_proxy_endpoint(self, mock_http_get):
-        os.environ["bookshelfURL"] = "http://localhost:13378"
-        os.environ["bookshelfToken"] = "mock_token"
-
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.headers = {"content-type": "image/jpeg"}
@@ -331,6 +329,10 @@ class TestWebUIRecapEndpoints(unittest.TestCase):
 
         with TestClient(app) as client:
             res = client.get("/api/cover-proxy?item_id=test-item-123")
+            mock_http_get.assert_awaited_once_with(
+                "http://localhost:13378/api/items/test-item-123/cover",
+                headers={"Authorization": "Bearer mock_token"},
+            )
             self.assertEqual(res.status_code, 200)
             self.assertEqual(res.headers["content-type"], "image/jpeg")
             self.assertEqual(res.content, b"fake-jpeg-binary-data")
