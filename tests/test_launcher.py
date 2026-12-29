@@ -137,6 +137,31 @@ class TestLauncher(unittest.TestCase):
                 self.assertEqual(result['code'], 1)
                 self.assertIn('exited unexpectedly with code 0', result['log'])
 
+    def test_shutdown_during_start_finishes_start_and_reaps_first_child(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=sig), patch.dict(os.environ, {
+                'WEBUI_ENABLED': 'true', 'BOT_ENABLED': 'true',
+            }), patch.object(launcher, 'Process') as create, patch.object(
+                launcher, 'wait', side_effect=AssertionError('Unexpected wait')
+            ):
+                child = create.return_value
+                child.pid = None
+                child.is_alive.side_effect = [True, False, False]
+
+                def start():
+                    # The parent can receive a signal before start publishes the PID.
+                    signal.getsignal(sig)(sig, None)
+                    child.pid = 123
+
+                child.start.side_effect = start
+                previous = signal.getsignal(sig)
+                launcher.main_launcher()
+                self.assertIs(signal.getsignal(sig), previous)
+                create.assert_called_once()
+                child.terminate.assert_called_once_with()
+                child.join.assert_called_once_with(timeout=5)
+                child.kill.assert_not_called()
+
     def test_deliberate_signals_stop_and_reap_children(self):
         for sig in (signal.SIGTERM, signal.SIGINT):
             for enabled in (('WebUI', 'Bot'), ('Bot',), ('WebUI',)):
