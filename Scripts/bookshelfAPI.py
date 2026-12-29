@@ -8,6 +8,7 @@ import ssl
 import sys
 import time
 import traceback
+from urllib.parse import quote
 from collections import defaultdict
 from datetime import datetime
 
@@ -46,7 +47,7 @@ HTTPX_TIMEOUT = Timeout(
 _selected_api_token = ContextVar('bookshelf_api_token', default=None)
 
 
-def _bookshelf_token():
+def bookshelf_current_token():
     selected = _selected_api_token.get()
     return os.environ.get('bookshelfToken') if selected is None else selected
 
@@ -119,7 +120,7 @@ def successMSG(endpoint, status):
 
 
 async def bookshelf_conn(endpoint: str, Headers=None, Data=None, Token=True, GET=False,
-                         POST=False, params=None, PATCH=False):
+                         POST=False, params=None, PATCH=False, base_url=None):
     """
     :param endpoint:
     :param Headers:
@@ -131,9 +132,9 @@ async def bookshelf_conn(endpoint: str, Headers=None, Data=None, Token=True, GET
     :param params:
     :return: r -> requests or httpx object if status 200.
     """
-    bookshelfURL = (os.environ.get("bookshelfURL") or SERVER_URL or "").rstrip("/")
+    bookshelfURL = (base_url or os.environ.get("bookshelfURL") or SERVER_URL or "").rstrip("/")
     API_URL = bookshelfURL + "/api" if not bookshelfURL.endswith("/api") else bookshelfURL
-    bookshelfToken = _bookshelf_token() or ""
+    bookshelfToken = bookshelf_current_token() or ""
 
     req_headers = dict(Headers) if Headers is not None else {}
     if Token and bookshelfToken and "Authorization" not in req_headers:
@@ -419,7 +420,7 @@ async def bookshelf_listening_stats():
     Gets the 10 most recent sessions for the logged in ABS user.
     :return: formatted_session_info, data
     """
-    bookshelfToken = _bookshelf_token()
+    bookshelfToken = bookshelf_current_token()
     endpoint = "/me/listening-stats"
     formatted_sessions = []
 
@@ -954,7 +955,7 @@ async def bookshelf_create_user(username: str, password, user_type: str, email=N
 
 
 async def bookshelf_library_csv(library_id: str, file_name='books.csv'):
-    bookshelfToken = _bookshelf_token()
+    bookshelfToken = bookshelf_current_token()
     endpoint = f'/libraries/{library_id}'
     headers = {'Authorization': f'Bearer {bookshelfToken}'}
     params = '?sort=media.metadata.authorName'
@@ -980,10 +981,27 @@ async def bookshelf_library_csv(library_id: str, file_name='books.csv'):
                 writer.writerow([title, author, series, year])
 
 
-async def bookshelf_cover_image(item_id: str):
-    """Return the public cover URL for a Discord embed."""
-    base_url = optional_image_url or os.environ["bookshelfURL"]
-    return f"{base_url.rstrip('/')}/api/items/{item_id}/cover"
+async def bookshelf_cover_bytes(item_id: str):
+    """Fetch protected cover bytes and MIME type through the shared client.
+
+    The configured image origin selects the same endpoint on that origin;
+    authentication stays in the header, never in an image URL.
+    """
+    endpoint = f"/items/{quote(str(item_id), safe='')}/cover"
+    # A separately hosted image service must not receive ABS credentials.
+    server = httpx.URL(os.environ.get("bookshelfURL") or SERVER_URL or "")
+    image = httpx.URL(optional_image_url) if optional_image_url else server
+    same_origin = (server.scheme, server.host, server.port) == (image.scheme, image.host, image.port)
+    response = await bookshelf_conn(endpoint, GET=True, Token=same_origin, base_url=optional_image_url or None)
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    content_type = response.headers.get('content-type', '').split(';')[0].strip().lower()
+    if response.status_code != 200 or not content_type.startswith('image/') or not response.content:
+        raise ValueError("Cover endpoint did not return image bytes")
+    return response.content, content_type
+
+
 
 
 async def bookshelf_all_library_items(library_id, params=''):
@@ -1324,7 +1342,7 @@ async def bookshelf_audio_obj(item_id: str, episode_index: int = 0, episodes=Non
              For podcasts: (audio_tracks, currentTime, session_id, title, duration, episode_id, episode_info)
     """
     bookshelfURL = os.environ.get("bookshelfURL", "")
-    bookshelfToken = _bookshelf_token() or ""
+    bookshelfToken = bookshelf_current_token() or ""
 
     if not bookshelfURL or not bookshelfToken:
         logger.error("Missing Bookshelf URL or Token in environment variables.")
@@ -1492,6 +1510,10 @@ async def bookshelf_session_update(session_id: str, item_id: str, current_time: 
                 serverCurrentTime = float(data.get('currentTime'))
                 session_itemID = data.get('libraryItemId')
 
+                if item_id != session_itemID:
+                    logger.warning("Session belongs to a different library item; skipping sync")
+                    return updatedTime, duration, serverCurrentTime, False
+
                 # Create Updated Time
                 if mark_finished:
                     # Force finish the book
@@ -1626,7 +1648,7 @@ async def bookshelf_search_books(title: str, provider=DEFAULT_PROVIDER, author='
     :returns: data -> item object from ABS api.
     """
     endpoint = '/search/books'
-    bookshelfToken = _bookshelf_token()
+    bookshelfToken = bookshelf_current_token()
     bookshelfURL = os.getenv('bookshelfURL')
     bookshelfURL = bookshelfURL + "/api" + endpoint
 

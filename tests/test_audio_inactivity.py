@@ -1,9 +1,6 @@
 import asyncio
 import unittest
-from datetime import datetime
-from functools import partial
-
-from interactions import IntervalTrigger, Task
+import discord
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -35,8 +32,8 @@ class TestAudioInactivity(unittest.IsolatedAsyncioTestCase):
         self.extension.announcement_message = None
         self.extension.activeSessions = 1
         self.extension.current_channel = 20
-        self.extension.session_update = SimpleNamespace(running=False, stop=Mock())
-        self.extension.auto_kill_session = SimpleNamespace(running=True, stop=Mock())
+        self.extension.session_update = SimpleNamespace(is_running=Mock(return_value=False), stop=Mock())
+        self.extension.auto_kill_session = SimpleNamespace(is_running=Mock(return_value=True), stop=Mock())
         self.close_session = AsyncMock()
         self.patch_close = patch.object(self.audio.c, 'bookshelf_close_session', self.close_session)
         self.patch_close.start()
@@ -47,8 +44,9 @@ class TestAudioInactivity(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seconds, 60)
             if during_wait:
                 during_wait()
-        with patch.object(self.audio.asyncio, 'sleep', side_effect=grace_period):
-            await self.audio.AudioPlayBack.auto_kill_session.callback(self.extension)
+        with patch.object(self.audio, 'asyncio', wraps=asyncio) as clock:
+            clock.sleep = AsyncMock(side_effect=grace_period)
+            await self.audio.AudioPlayBack.auto_kill_session.coro(self.extension)
 
     async def test_timeout_cleans_active_adapter_without_command_client_voice(self):
         await self.run_timeout()
@@ -85,8 +83,8 @@ class TestAudioInactivity(unittest.IsolatedAsyncioTestCase):
         self.extension.audio_message = Mock()
         self.extension.voice_state = SimpleNamespace(stop=Mock(), disconnect=AsyncMock())
         self.extension.audioObj = Mock()
-        self.extension.auto_kill_session = SimpleNamespace(running=True, stop=Mock())
-        self.extension.session_update = SimpleNamespace(running=True, stop=Mock())
+        self.extension.auto_kill_session = SimpleNamespace(is_running=Mock(return_value=True), stop=Mock())
+        self.extension.session_update = SimpleNamespace(is_running=Mock(return_value=True), stop=Mock())
 
     def assert_replacement_retained(self):
         self.assertEqual(self.extension.sessionID, 'new-session')
@@ -127,8 +125,19 @@ class TestAudioInactivity(unittest.IsolatedAsyncioTestCase):
     async def test_replacement_during_cleanup_announcement_is_retained(self):
         async def replace(**kwargs):
             self.replace_session()
-        self.extension.announcement_message = SimpleNamespace(edit=AsyncMock(side_effect=replace))
+        attachment = discord.Attachment(data={
+            'id': '1', 'filename': 'bookshelf-cover-image-book.png', 'size': 1,
+            'url': 'https://cdn.invalid/cover', 'proxy_url': 'https://cdn.invalid/cover',
+        }, state=SimpleNamespace(http=None))
+        self.extension.bookItemID = 'book'
+        self.extension.cover_image = 'https://old.invalid/?token=secret'
+        announcement = SimpleNamespace(edit=AsyncMock(side_effect=replace), attachments=[attachment])
+        self.extension.announcement_message = announcement
         await self.run_timeout()
+        sent = announcement.edit.await_args.kwargs
+        self.assertEqual(sent['embed'].image.url, 'attachment://' + attachment.filename)
+        self.assertEqual(sent['attachments'], [attachment])
+        self.assertNotIn('secret', str(sent['embed'].to_dict()))
         self.assert_replacement_retained()
         self.close_session.assert_not_awaited()
 
@@ -178,52 +187,77 @@ class TestAudioInactivity(unittest.IsolatedAsyncioTestCase):
 
     async def check_resume_then_pause_with_real_timer(self, during_edit=False):
         extension = self.extension
-        timer = Task(partial(self.audio.AudioPlayBack.auto_kill_session.callback, extension),
-                     IntervalTrigger(hours=1))
-        extension.auto_kill_session = timer
+        # Remove only the external-effect stub: the Cog descriptor supplies
+        # its real, instance-bound discord.ext.tasks.Loop and before_loop.
+        del extension.auto_kill_session
+        timer = extension.auto_kill_session
+        timer.change_interval(seconds=0.001)
         extension.session_update.start = Mock()
         extension.update_callback_embed = AsyncMock()
         self.voice.pause = Mock()
         self.voice.resume = Mock()
         entered = asyncio.Event()
         release = asyncio.Event()
-        ctx = Mock()
+        edit_entered = asyncio.Event()
+        edit_release = asyncio.Event()
+        ctx = Mock(spec=discord.Interaction)
+        ctx.response = SimpleNamespace(is_done=Mock(return_value=False), send_message=AsyncMock())
+        ctx.followup = SimpleNamespace(send=AsyncMock())
         callbacks = self.audio.AudioPlayBack
-        timer.on_error = Mock()
-        fired = None
-        schedulers = []
+        fixture_tasks = []
 
         async def resume_and_pause():
-            await callbacks.callback_play_button.callback(extension, ctx)
-            await callbacks.callback_pause_button.callback(extension, ctx)
-            schedulers.append(timer.task)
+            await callbacks.callback_play_button(extension, ctx)
+            await callbacks.callback_pause_button(extension, ctx)
 
         async def grace(seconds):
-            self.assertEqual(seconds, 60)
-            entered.set()
-            await release.wait()
+            if seconds == 60:
+                entered.set()
+                await release.wait()
+            else:
+                # Leave the SDK clock and the controller's relative initial
+                # wait real; only the source's 60-second grace is held.
+                await asyncio.sleep(seconds)
 
         async def edit(**kwargs):
             if during_edit:
-                await resume_and_pause()
+                edit_entered.set()
+                # The independent interaction below overlaps this suspended
+                # edit. It is never a child awaited by the old notification.
+                await edit_release.wait()
 
         self.warning.edit.side_effect = edit
         try:
             with patch.object(self.audio, 'can_control_session', AsyncMock(return_value=True)), \
-                 patch.object(timer, 'start', wraps=timer.start) as start, \
-                 patch.object(self.audio.asyncio, 'sleep', side_effect=grace):
-                await callbacks.callback_pause_button.callback(extension, ctx)
-                schedulers.append(timer.task)
-                # Use the real SDK's dispatch and exactly the arguments passed to its scheduler.
-                fired = timer._fire(datetime.now(), *start.call_args.args)
+                 patch.object(self.audio, 'asyncio', wraps=asyncio) as clock:
+                clock.sleep = AsyncMock(side_effect=grace)
+                # Exception matching needs the actual class, not a wrapped mock.
+                clock.CancelledError = asyncio.CancelledError
+                await callbacks.callback_pause_button(extension, ctx)
+                first = timer.get_task()
+                fixture_tasks.append(first)
                 await asyncio.wait_for(entered.wait(), timeout=1)
-                if not during_edit:
-                    await resume_and_pause()
-                    self.assertFalse(fired.done(), 'SDK stop must leave its fired callback alive')
+                # The replacement pause uses the same native Loop but must
+                # remain pending rather than immediately warn a second time.
+                timer.change_interval(hours=1)
+                if during_edit:
+                    release.set()
+                    await asyncio.wait_for(edit_entered.wait(), timeout=1)
+                interaction = asyncio.create_task(resume_and_pause())
+                fixture_tasks.append(interaction)
+                await asyncio.wait_for(asyncio.shield(interaction), timeout=1)
                 release.set()
-                await asyncio.wait_for(fired, timeout=1)
-                self.assertIsNot(schedulers[0], timer.task)
-                self.assertTrue(timer.running)
+                await asyncio.wait_for(
+                    asyncio.gather(first, return_exceptions=True), timeout=1)
+                self.assertTrue(first.cancelled(), 'the old timer must finish by cancellation')
+                # restart schedules its new Loop after cancellation completes.
+                await asyncio.sleep(0)
+                replacement = timer.get_task()
+                if replacement is not None and replacement not in fixture_tasks:
+                    fixture_tasks.append(replacement)
+                self.assertIsNot(first, replacement)
+                self.assertTrue(timer.is_running())
+                self.assertFalse(timer.failed())
                 self.assertEqual(extension.play_state, 'paused')
                 self.assertEqual(extension.sessionID, 'old-session')
                 self.voice.stop.assert_not_called()
@@ -231,11 +265,23 @@ class TestAudioInactivity(unittest.IsolatedAsyncioTestCase):
                 self.audio_source.cleanup.assert_not_called()
                 self.close_session.assert_not_awaited()
                 self.warning.delete.assert_awaited_once_with()
-                timer.on_error.assert_not_called()
         finally:
             release.set()
-            timer.stop()
-            await asyncio.gather(*schedulers, *([fired] if fired else []), return_exceptions=True)
+            edit_release.set()
+            # Cancel rather than stop: stop is graceful and an hour-long
+            # before_loop must not survive the fixture, even after failure.
+            for task in fixture_tasks:
+                if task is not None and not task.done():
+                    task.cancel()
+            await asyncio.gather(*[task for task in fixture_tasks if task is not None],
+                                 return_exceptions=True)
+            # A pending restart callback can have installed a new task while
+            # the cancelled old task settled; collect that native task too.
+            await asyncio.sleep(0)
+            current = timer.get_task()
+            timer.cancel()
+            if current is not None:
+                await asyncio.gather(current, return_exceptions=True)
 
     async def test_resume_then_pause_during_grace_keeps_new_timer(self):
         await self.check_resume_then_pause_with_real_timer()

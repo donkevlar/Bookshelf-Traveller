@@ -1,177 +1,136 @@
-from interactions import *
 import logging
 import os
+from contextlib import closing
+
+import discord
+from discord import app_commands
+from discord.ext import commands
 
 import bookshelfAPI as c
 import settings as s
 from utils import ownership_check
 
-# Logger Config
 logger = logging.getLogger("bot")
-
 EPHEMERAL_OUTPUT = s.EPHEMERAL_OUTPUT
 
 
-def option_library_name():
-    def wrapper(func):
-        return slash_option(
-            name="library_name",
-            opt_type=OptionType.STRING,
-            description="Select a library",
-            required=True,
-            autocomplete=True
-        )(func)
-
-    return wrapper
-
-
-class ABSAdmin(Extension):
+class ABSAdmin(commands.Cog):
     def __init__(self, bot):
-        pass
+        self.bot = bot
 
-    # Slash Commands ---------------------------
-
-    # Searches for a specific user, uses autocomplete to retrieve the inputted name
-    @slash_command(name="user-search",
-                   description="Searches for a specific user, case sensitive")
-    @check(ownership_check)
-    @slash_option(name="name", description="enter a valid username", required=True, opt_type=OptionType.STRING)
-    async def search_user(self, ctx: SlashContext, name: str):
+    @app_commands.command(name="user-search",
+                          description="Searches for a specific user, case sensitive")
+    @app_commands.check(ownership_check)
+    @app_commands.describe(name="enter a valid username")
+    async def search_user(self, interaction: discord.Interaction, name: str):
         try:
-            isFound, username, user_id, last_seen, isActive = c.bookshelf_search_users(name)
-
-            if isFound:
-                formatted_data = (
-                    f'Last Seen: {last_seen}\n'
-                    f'is Active: {isActive}\n'
-                )
-
-                # Create Embed Message
-                embed_message = Embed(
-                    title=f"User Info | {username}",
-                    description=f"User information for {username}",
-                    color=ctx.author.accent_color
-                )
-                embed_message.add_field(name="Username", value=username, inline=False)
-                embed_message.add_field(name="User ID", value=user_id, inline=False)
-                embed_message.add_field(name="General Information", value=formatted_data, inline=False)
-
-                # Send message
-                await ctx.send(embed=embed_message, ephemeral=EPHEMERAL_OUTPUT)
-                logger.info(f' Successfully sent command: search_user')
-
-        except TypeError as e:
-            await ctx.send("Could not find that user, try a different name or make sure that it is spelt correctly.",
-                           ephemeral=EPHEMERAL_OUTPUT)
-            logger.warning(f' Error: {e}')
-
+            result = await c.bookshelf_search_users(name)
+            if result is None or not result[0]:
+                await interaction.response.send_message(
+                    "Could not find that user, try a different name or make sure that it is spelt correctly.",
+                    ephemeral=EPHEMERAL_OUTPUT)
+                return
+            isFound, username, user_id, last_seen, isActive = result
+            formatted_data = f'Last Seen: {last_seen}\nis Active: {isActive}\n'
+            embed_message = discord.Embed(
+                title=f"User Info | {username}",
+                description=f"User information for {username}",
+                color=interaction.user.accent_color)
+            embed_message.add_field(name="Username", value=username, inline=False)
+            embed_message.add_field(name="User ID", value=user_id, inline=False)
+            embed_message.add_field(name="General Information", value=formatted_data, inline=False)
+            await interaction.response.send_message(embed=embed_message, ephemeral=EPHEMERAL_OUTPUT)
+            logger.info(' Successfully sent command: search_user')
         except Exception as e:
-            await ctx.send("Could not complete this at the moment, please try again later.", ephemeral=EPHEMERAL_OUTPUT)
-            logger.warning(
-                f'User:{self.bot.user} (ID: {self.bot.user.id}) | Error occurred: {e} | Command Name: search_user')
+            if interaction.response.is_done():
+                await interaction.followup.send(
+                    "Could not complete this at the moment, please try again later.", ephemeral=EPHEMERAL_OUTPUT)
+            else:
+                await interaction.response.send_message(
+                    "Could not complete this at the moment, please try again later.", ephemeral=EPHEMERAL_OUTPUT)
+            logger.warning('Error occurred in search_user: %s', e)
 
-    # Create user
-    @slash_command(name="add-user",
-                   description="Will create a user, user types: 'admin', 'guest', 'user' | Default = user")
-    @check(ownership_check)
-    @slash_option(name="name", description="enter a valid username", required=True, opt_type=OptionType.STRING)
-    @slash_option(name="password", description="enter a unique password, note: CHANGE THIS LATER", required=True,
-                  opt_type=OptionType.STRING)
-    @slash_option(name="user_type", description="select user type", required=True, opt_type=OptionType.STRING,
-                  autocomplete=True)
-    @slash_option(name="email", description="enter a valid email address", required=False, opt_type=OptionType.STRING)
-    async def add_user(self, ctx: SlashContext, name: str, password: str, user_type="user", email=None):
+    @app_commands.command(name="add-user",
+                          description="Will create a user, user types: 'admin', 'guest', 'user' | Default = user")
+    @app_commands.check(ownership_check)
+    @app_commands.describe(name="enter a valid username",
+                           password="enter a unique password, note: CHANGE THIS LATER",
+                           user_type="select user type", email="enter a valid email address")
+    async def add_user(self, interaction: discord.Interaction, name: str, password: str,
+                       user_type: str, email: str = None):
         try:
             user_id, c_username = await c.bookshelf_create_user(name, password, user_type, email=email)
-            await ctx.send(f"Successfully Created User: {c_username} with ID: {user_id}", ephemeral=True)
-            # Send transaction to owner.
-            await ctx.bot.owner.send(f'User Created: {c_username}, with ID: {user_id}. Command issued by {ctx.author}')
-            logger.info(f' Successfully sent command: add-user')
-
+            await interaction.response.send_message(
+                f"Successfully Created User: {c_username} with ID: {user_id}", ephemeral=True)
+            app_info = interaction.client.application
+            if app_info is None:
+                app_info = await interaction.client.application_info()
+            await app_info.owner.send(
+                f'User Created: {c_username}, with ID: {user_id}. Command issued by {interaction.user}')
+            logger.info(' Successfully sent command: add-user')
         except Exception as e:
-            await ctx.send("Could not complete this at the moment, please try again later.", ephemeral=True)
-            logger.warning(
-                f'User:{self.bot.user} (ID: {self.bot.user.id}) | Error occurred: {e} | Command Name: add-user')
-            logger.error(f"Unexpected error occured while attempting to create user: {e}")
+            if interaction.response.is_done():
+                await interaction.followup.send(
+                    "Could not complete this at the moment, please try again later.", ephemeral=True)
+            else:
+                await interaction.response.send_message(
+                    "Could not complete this at the moment, please try again later.", ephemeral=True)
+            logger.warning('Error occurred in add-user: %s', e)
 
-    # Pulls the complete list of items in a library in csv
-    @slash_command(name="book-list-csv",
-                   description="Get complete list of items in a given library, outputs a csv")
-    @check(ownership_check)
-    @slash_option(name="library_name", description="enter a valid library name", required=True,
-                  opt_type=OptionType.STRING, autocomplete=True)
-    async def library_csv_booklist(self, ctx: SlashContext, library_name: str):
+    @app_commands.command(name="book-list-csv",
+                          description="Get complete list of items in a given library, outputs a csv")
+    @app_commands.check(ownership_check)
+    @app_commands.describe(library_name="enter a valid library name")
+    async def library_csv_booklist(self, interaction: discord.Interaction, library_name: str):
+        await interaction.response.defer(ephemeral=True)
         try:
-            await ctx.defer(ephemeral=True)
-            # Get Current Working Directory
-            current_directory = os.getcwd()
-
-            # Create CSV File
             await c.bookshelf_library_csv(library_name)
-
-            # Get Filepath
-            file_path = os.path.join(current_directory, 'books.csv')
-
-            await ctx.send(file=File(file_path), ephemeral=EPHEMERAL_OUTPUT)
-            logger.info(f' Successfully sent command: test-connection')
-
+            file_path = os.path.join(os.getcwd(), 'books.csv')
+            with closing(discord.File(file_path)) as csv_file:
+                await interaction.followup.send(file=csv_file, ephemeral=EPHEMERAL_OUTPUT)
+            logger.info(' Successfully sent command: book-list-csv')
         except Exception as e:
+            await interaction.followup.send(
+                "Could not complete this at the moment, please try again later.", ephemeral=EPHEMERAL_OUTPUT)
+            logger.warning('Error occurred in book-list-csv: %s', e)
 
-            await ctx.send("Could not complete this at the moment, please try again later.", ephemeral=EPHEMERAL_OUTPUT)
-
-            logger.warning(
-                f'User:{self.bot.user} (ID: {self.bot.user.id}) | Error occured: {e} | Command Name: add-user')
-
-    # tests the connection to the server
-    @slash_command(name="test-connection",
-                   description="test the connection between this bot and the audiobookshelf server, "
-                               "optionally can place any url")
-    @check(ownership_check)
-    async def test_server_connection(self, ctx: SlashContext):
+    @app_commands.command(name="test-connection",
+                          description="test the connection between this bot and the audiobookshelf server, "
+                                      "optionally can place any url")
+    @app_commands.check(ownership_check)
+    async def test_server_connection(self, interaction: discord.Interaction):
         try:
-
             status = c.bookshelf_test_connection()
-            await ctx.send(f"Successfully connected to {os.getenv('bookshelfURL')} with status: {status}",
-                           ephemeral=EPHEMERAL_OUTPUT)
-
-            logger.info(f' Successfully sent command: test-connection')
-
+            await interaction.response.send_message(
+                f"Successfully connected to {os.getenv('bookshelfURL')} with status: {status}",
+                ephemeral=EPHEMERAL_OUTPUT)
+            logger.info(' Successfully sent command: test-connection')
         except Exception as e:
-            logger.warning(
-                f'User:{self.bot.user} (ID: {self.bot.user.id}) | Error occured: {e} | Command Name: add-user')
+            logger.warning('Error occurred in test-connection: %s', e)
 
-    # Autocomplete and Options -----------------------
-
-    # Autocomplete, pulls all the libraries
     @library_csv_booklist.autocomplete("library_name")
-    async def autocomplete_library_csv(self, ctx: AutocompleteContext):
+    async def autocomplete_library_csv(self, interaction: discord.Interaction, current: str):
         library_data = await c.bookshelf_libraries()
-        choices = []
+        return [app_commands.Choice(name=name, value=library_id)
+                for name, (library_id, audiobooks_only) in library_data.items()
+                if current.casefold() in name.casefold()][:25]
 
-        for name, (library_id, audiobooks_only) in library_data.items():
-            choices.append({"name": name, "value": library_id})
-
-        print(choices)
-        await ctx.send(choices=choices)
-
-    # Autocomplete searches the username within the abs api
     @search_user.autocomplete("name")
-    async def user_search_autocomplete(self, ctx: AutocompleteContext):
-        user_input = ctx.input_text
-        isFound, username, user_id, last_seen, isActive = await c.bookshelf_search_users(user_input)
-        choice = []
-        if user_input.lower() == username.lower() or user_input.lower() in username.lower():
-            choice = [{"name": f"{username}", "value": f"{username}"}]
+    async def user_search_autocomplete(self, interaction: discord.Interaction, current: str):
+        result = await c.bookshelf_search_users(current)
+        if result is None or not result[0]:
+            return []
+        username = result[1]
+        if current.casefold() in username.casefold():
+            return [app_commands.Choice(name=username, value=username)]
+        return []
 
-        await ctx.send(choices=choice)
-
-    # Autocomplete for user types, static choices
     @add_user.autocomplete("user_type")
-    async def autocomplete_user_search_type(self, ctx: AutocompleteContext):
-        choices = [
-            {"name": "User", "value": "user"},
-            {"name": "Guest", "value": "guest"}
-        ]
+    async def autocomplete_user_search_type(self, interaction: discord.Interaction, current: str):
+        return [app_commands.Choice(name=name, value=value)
+                for name, value in [("User", "user"), ("Guest", "guest")]
+                if current.casefold() in name.casefold()][:25]
 
-        await ctx.send(choices=choices)
 
+async def setup(bot):
+    await bot.add_cog(ABSAdmin(bot))

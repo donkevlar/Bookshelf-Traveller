@@ -12,10 +12,12 @@ import settings as s
 from multi_user import search_user_db
 from wishlist import search_wishlist_db, mark_book_as_downloaded
 
-from interactions import *
-from interactions.api.events import Startup
+import discord
+from discord import Embed, app_commands
+from discord.ext import commands, tasks
+from ui_components import PaginationView, page_covers
+from utils import is_bot_owner
 from datetime import datetime, timedelta
-from interactions.ext.paginators import Paginator
 from dotenv import load_dotenv
 
 # Load environment variables
@@ -348,6 +350,7 @@ async def close_task_database():
     global task_db
     if task_db:
         await task_db.close()
+        task_db = None
 
 
 # Wrapper functions for backward compatibility
@@ -487,14 +490,32 @@ async def newBookList(task_frequency=TASK_FREQUENCY) -> list:
     return items_added
 
 
-class SubscriptionTask(Extension):
+class SubscriptionTask(commands.Cog):
     def __init__(self, bot):
         """Initialize the subscription task extension."""
+        self.bot = bot
+        self._startup_task = None
         self.TaskChannel = None
         self.TaskChannelID = None
         self.ServerNickName = ''
         self.embedColor = None
         self.bot.admin_token = None
+
+    async def cog_load(self):
+        await initialize_task_database()
+        self._startup_task = asyncio.create_task(self.tasks_startup())
+
+    async def cog_unload(self):
+        pending = [self._startup_task]
+        for loop in (self.newBookTask, self.finishedBookTask):
+            pending.append(loop.get_task())
+            loop.cancel()
+        for task in pending:
+            if task is not None:
+                task.cancel()
+        await asyncio.gather(*(task for task in pending if task is not None),
+                             return_exceptions=True)
+        await close_task_database()
 
     async def get_server_name_db(self, discord_id: int = 0, task: str = "new-book-check") -> str:
         server_name = os.getenv("DEFAULT_SERVER_NAME", "Audiobookshelf")
@@ -509,7 +530,25 @@ class SubscriptionTask(Extension):
         self.ServerNickName = server_name
         return server_name
 
-    async def send_user_wishlist(self, discord_id: int, title: str, author: str, embed: list):
+    async def send_book_notification(self, destination, content, embeds, item_ids, *, edit=False):
+        if len(embeds) != len(item_ids):
+            raise ValueError('Notification pages and item IDs must match')
+        pages = [embed.copy() for embed in embeds]
+        artwork = page_covers(item_ids, filename_prefix='book-cover')
+        files = []
+        try:
+            for index, page in enumerate(pages):
+                files.extend(await artwork(index, page))
+            if edit:
+                message = await destination.send(content=content)
+                return await message.edit(embeds=pages, attachments=files)
+            return await destination.send(content=content, embeds=pages, files=files)
+        finally:
+            for file in files:
+                file.close()
+                file.fp.close()
+
+    async def send_user_wishlist(self, discord_id: int, title: str, author: str, embed: list, item_id: str):
         """
         Send wishlist notification to user when their requested book becomes available.
 
@@ -534,9 +573,9 @@ class SubscriptionTask(Extension):
         msg = f"Hello **{user.display_name}**, one of your wishlisted books has become available! **{title}** by author **{author}** is now available on your Audiobookshelf server: **{name}**!"
         if len(embed) > 10:
             for emb in embed:
-                await user.send(content=msg, embed=emb)
+                await self.send_book_notification(user, msg, [emb], [item_id])
         else:
-            await user.send(content=msg, embeds=embed)
+            await self.send_book_notification(user, msg, embed, [item_id] * len(embed))
 
     async def NewBookCheckEmbed(self, task_frequency=TASK_FREQUENCY, enable_notifications=False, items_added=None):
         """
@@ -576,7 +615,6 @@ class SubscriptionTask(Extension):
                 logger.debug(f"Processing book: {title}")
 
                 wishlisted = False
-                cover_link = await c.bookshelf_cover_image(bookID) or "https://your-default-cover-url.com"
 
                 wl_search = await search_wishlist_db(title=title)
                 if wl_search:
@@ -586,7 +624,7 @@ class SubscriptionTask(Extension):
                 embed_message = Embed(
                     title=f"{title}",
                     description=f"Recently added book for [{self.ServerNickName}]({bookshelfURL})",
-                    color=self.embedColor or FlatUIColors.ORANGE
+                    color=self.embedColor or 0xe67e22
                 )
 
                 embed_message.add_field(name="Title", value=title, inline=False)
@@ -599,8 +637,7 @@ class SubscriptionTask(Extension):
                 item_url = img_url if (img_url and "https" in img_url) else bookshelfURL
                 embed_message.url = f"{item_url}/item/{bookID}"
 
-                embed_message.add_image(cover_link)
-                embed_message.footer = f"{s.bookshelf_traveller_footer} | {self.ServerNickName}"
+                embed_message.set_footer(text=f"{s.bookshelf_traveller_footer} | {self.ServerNickName}")
 
                 embeds.append(embed_message)
 
@@ -611,7 +648,7 @@ class SubscriptionTask(Extension):
                         if enable_notifications:
                             # Send notification and update database
                             await self.send_user_wishlist(discord_id=discord_id, title=title, author=author,
-                                                          embed=[embed_message])
+                                                          embed=[embed_message], item_id=bookID)
                             await mark_book_as_downloaded(discord_id=discord_id, title=search_title)
 
             return embeds
@@ -698,9 +735,6 @@ class SubscriptionTask(Extension):
             finishedAtTime = int(book.get('finishedAt'))
             username = book.get('username')
 
-            # Get cover link
-            cover_link = await c.bookshelf_cover_image(bookID)
-
             # Convert time to regular format
             formatted_time = finishedAtTime / 1000
             formatted_time = datetime.fromtimestamp(formatted_time)
@@ -710,7 +744,7 @@ class SubscriptionTask(Extension):
             embed_message = Embed(
                 title=f"{count}. Recently Finished Book | {title}",
                 description=f"Recently finished books for [{self.ServerNickName}]({serverURL})",
-                color=self.embedColor or FlatUIColors.ORANGE
+                color=self.embedColor or 0xe67e22
             )
 
             embed_message.add_field(name="Title", value=title, inline=False)
@@ -723,8 +757,7 @@ class SubscriptionTask(Extension):
                 serverURL = img_url
             embed_message.url = f"{serverURL}/item/{bookID}"
 
-            embed_message.add_image(cover_link)
-            embed_message.footer = f"{s.bookshelf_traveller_footer} | {self.ServerNickName}"
+            embed_message.set_footer(text=f"{s.bookshelf_traveller_footer} | {self.ServerNickName}")
 
             embeds.append(embed_message)
 
@@ -733,29 +766,29 @@ class SubscriptionTask(Extension):
     @staticmethod
     async def embed_color_selector(color: int = 0):
         color = int(color)
-        selected_color = FlatUIColors.CARROT
+        selected_color = 0xe67e22
         # Yellow
         if color == 1:
-            selected_color = FlatUIColors.SUNFLOWER
+            selected_color = 0xf1c40f
         # Orange
         elif color == 2:
-            selected_color = FlatUIColors.CARROT
+            selected_color = 0xe67e22
         # Purple
         elif color == 3:
-            selected_color = FlatUIColors.AMETHYST
+            selected_color = 0x9b59b6
         # Turquoise
         elif color == 4:
-            selected_color = FlatUIColors.TURQUOISE
+            selected_color = 0x1abc9c
         # Red
         elif color == 5:
-            selected_color = FlatUIColors.ALIZARIN
+            selected_color = 0xe74c3c
         # Green
         elif color == 6:
-            selected_color = FlatUIColors.EMERLAND
+            selected_color = 0x2ecc71
 
         return selected_color
 
-    @Task.create(trigger=IntervalTrigger(minutes=TASK_FREQUENCY))
+    @tasks.loop(minutes=TASK_FREQUENCY)
     async def newBookTask(self):
         task_name = "new-book-check-execution"
 
@@ -809,7 +842,7 @@ class SubscriptionTask(Extension):
                         continue
 
                     # --- Fetch the channel
-                    channel_query = await self.bot.fetch_channel(channel_id=channel_id, force=True)
+                    channel_query = await self.bot.fetch_channel(channel_id)
                     if not channel_query:
                         logger.warning(f"Could not fetch channel {channel_id}")
                         continue
@@ -841,12 +874,13 @@ class SubscriptionTask(Extension):
 
                     # --- Send notifications
                     if len(embeds_to_send) < 10:
-                        msg = await channel_query.send(content="New books have been added to your library!")
-                        await msg.edit(embeds=embeds_to_send)
+                        await self.send_book_notification(
+                            channel_query, "New books have been added to your library!",
+                            embeds_to_send, books_to_send, edit=True)
                     else:
                         await channel_query.send(content="New books have been added to your library!")
-                        for embed in embeds_to_send:
-                            await channel_query.send(embed=embed)
+                        for embed, item_id in zip(embeds_to_send, books_to_send, strict=True):
+                            await self.send_book_notification(channel_query, None, [embed], [item_id])
 
                     logger.info(f"Sent {len(embeds_to_send)} new book notifications to channel {channel_id}")
 
@@ -863,7 +897,7 @@ class SubscriptionTask(Extension):
             await release_task_lock(task_name)
             logger.debug(f"Released lock for {task_name}")
 
-    @Task.create(trigger=IntervalTrigger(minutes=TASK_FREQUENCY))
+    @tasks.loop(minutes=TASK_FREQUENCY)
     async def finishedBookTask(self):
         task_name = 'finished-book-check-execution'
 
@@ -898,7 +932,7 @@ class SubscriptionTask(Extension):
                             logger.warning("No embeds created despite having finished books")
                             continue
 
-                        channel_query = await self.bot.fetch_channel(channel_id=channel_id, force=True)
+                        channel_query = await self.bot.fetch_channel(channel_id)
                         if not channel_query:
                             logger.warning(f"Could not fetch channel {channel_id}")
                             continue
@@ -922,15 +956,17 @@ class SubscriptionTask(Extension):
                         if books_to_send:
                             embeds_to_send = [embeds[i] for i in books_to_send if i < len(embeds)]
 
+                            item_ids = [book_list[i].get('libraryItemId')
+                                        for i in books_to_send if i < len(embeds)]
                             if len(embeds_to_send) < 10:
-                                msg = await channel_query.send(
-                                    content="These books have been recently finished in your library!")
-                                await msg.edit(embeds=embeds_to_send)
+                                await self.send_book_notification(
+                                    channel_query, "These books have been recently finished in your library!",
+                                    embeds_to_send, item_ids, edit=True)
                             else:
                                 await channel_query.send(
                                     content="These books have been recently finished in your library!")
-                                for embed in embeds_to_send:
-                                    await channel_query.send(embed=embed)
+                                for embed, item_id in zip(embeds_to_send, item_ids, strict=True):
+                                    await self.send_book_notification(channel_query, None, [embed], [item_id])
 
                             for idx in books_to_send:
                                 if idx < len(embeds):
@@ -957,94 +993,43 @@ class SubscriptionTask(Extension):
 
     # Slash Commands ----------------------------------------------------
 
-    @slash_command(name="new-book-check",
-                   description="Verify if a new book has been added to your library. Can be setup as a task.",
-                   dm_permission=True)
-    @slash_option(name="minutes", description=f"Lookback period, in minutes. "
-                                              f"Defaults to {TASK_FREQUENCY} minutes. DOES NOT AFFECT TASK.",
-                  opt_type=OptionType.INTEGER)
-    @slash_option(name="color", description="Will override the new book check embed color.", opt_type=OptionType.STRING,
-                  autocomplete=True)
-    #@slash_option(name="enable_task", description="If set to true will enable recurring task.",
-    #              opt_type=OptionType.BOOLEAN)
-    #@slash_option(name="disable_task", description="If set to true, this will disable the task.",
-    #              opt_type=OptionType.BOOLEAN)
-    async def newBookCheck(self, ctx: InteractionContext, minutes=TASK_FREQUENCY, color=None):
+    @app_commands.command(name="new-book-check",
+                          description="Verify if a new book has been added to your library. Can be setup as a task.")
+    @app_commands.describe(minutes="Lookback in minutes; does not affect the task interval.",
+                           color="Override the new book check embed color.")
+    async def newBookCheck(self, ctx: discord.Interaction, minutes: int = TASK_FREQUENCY,
+                           color: Optional[str] = None):
         if color and minutes == TASK_FREQUENCY:
             self.embedColor = await self.embed_color_selector(color)
-            await ctx.send("Successfully updated color!", ephemeral=True)
+            await ctx.response.send_message("Successfully updated color!", ephemeral=True)
             return
-        # if enable_task and not disable_task:
-        #     logger.info('Activating New Book Task! A message will follow.')
-        #     if not self.newBookTask.running:
-        #         operationSuccess = False
-        #         search_result = await search_task_db(ctx.author_id, task='new-book-check')
-        #         if search_result:
-        #             logger.debug(f"Found active task setup for user {ctx.author_id}")
-        #             operationSuccess = True
-
-        #         if operationSuccess:
-        #             if color:
-        #                 self.embedColor = await self.embed_color_selector(color)
-
-        #             await ctx.send(
-        #                 f"Activating New Book Task! This task will automatically refresh every *{TASK_FREQUENCY} minutes*!",
-        #                 ephemeral=True)
-
-        #             self.newBookTask.start()
-        #             return
-        #         else:
-        #             await ctx.send("Error activating new book task. Please visit logs for more information. "
-        #                            "Please make sure to setup the task prior to activation by using command **/setup-tasks**",
-        #                            ephemeral=True)
-        #             return
-        #     else:
-        #         logger.warning('New book check task was already running, ignoring...')
-        #         await ctx.send('New book check task is already running, ignoring...', ephemeral=True)
-        #         return
-        # elif disable_task and not enable_task:
-        #     if self.newBookTask.running:
-        #         if color:
-        #             self.embedColor = await self.embed_color_selector(color)
-        #         await ctx.send("Disabled Task: *Recently Added Books*", ephemeral=True)
-        #         self.newBookTask.stop()
-        #         return
-        #     else:
-        #         pass
-        # elif disable_task and enable_task:
-        #     await ctx.send(
-        #         "Invalid option entered, please ensure only one option is entered from this command at a time.")
-        #     return
         # Set server nickname
-        await self.get_server_name_db(discord_id=ctx.author_id)
+        await self.get_server_name_db(discord_id=ctx.user.id)
 
-        await ctx.send(f'Searching for recently added books in given period of {minutes} minutes.', ephemeral=True)
+        await ctx.response.send_message(f'Searching for recently added books in given period of {minutes} minutes.', ephemeral=True)
         if color:
             self.embedColor = await self.embed_color_selector(color)
-        embeds = await self.NewBookCheckEmbed(task_frequency=minutes, enable_notifications=False)
+        items = await newBookList(minutes) or []
+        embeds = await self.NewBookCheckEmbed(
+            task_frequency=minutes, enable_notifications=False, items_added=items)
         if embeds:
             logger.info(f'Recent books found in given search period of {minutes} minutes!')
-            paginator = Paginator.create_from_embeds(self.bot, *embeds)
+            paginator = PaginationView(
+                embeds, ctx.user.id, files_for_page=page_covers([item.get('id') for item in items]))
             await paginator.send(ctx, ephemeral=True)
         else:
-            await ctx.send(f"No recent books found in given search period of {minutes} minutes.",
+            await ctx.followup.send(f"No recent books found in given search period of {minutes} minutes.",
                            ephemeral=True)
             logger.info(f'No recent books found.')
 
-    @check(is_owner())
-    @slash_command(name='setup-tasks', description="Setup a task", dm_permission=False)
-    @slash_option(name='task', description='The task you wish to setup', required=True, autocomplete=True,
-                  opt_type=OptionType.STRING)
-    @slash_option(opt_type=OptionType.CHANNEL, name="channel", description="select a channel",
-                  channel_types=[ChannelType.GUILD_TEXT], required=True)
-    @slash_option(name='user', description="Select a stored user for the task to be executed by.",
-                  opt_type=OptionType.STRING, autocomplete=True, required=True)
-    @slash_option(name="server_name",
-                  description="Give your Audiobookshelf server a nickname. This will overwrite the previous name.",
-                  opt_type=OptionType.STRING, required=True)
-    @slash_option(name='color', description='Embed message optional accent color, overrides default author color.',
-                  opt_type=OptionType.STRING)
-    async def task_setup(self, ctx: SlashContext, task, channel, user, server_name, color=None):
+    @app_commands.command(name='setup-tasks', description="Setup a task")
+    @app_commands.guild_only()
+    @app_commands.check(is_bot_owner)
+    @app_commands.describe(task="The task you wish to setup", channel="Select a text channel",
+                           user="Stored user the task executes as", server_name="Audiobookshelf server nickname",
+                           color="Optional embed accent color")
+    async def task_setup(self, ctx: discord.Interaction, task: str, channel: discord.TextChannel,
+                         user: str, server_name: str, color: Optional[str] = None):
         task_name = ""
         success = False
         task_instruction = ''
@@ -1059,9 +1044,12 @@ class SubscriptionTask(Extension):
                 user_result = search_user_db(user=user)
         except Exception as e:
             logger.error(f"Error searching user db: {e}")
-            await ctx.send("Failed to retrieve user information. Please check logs.", ephemeral=True)
+            await ctx.response.send_message("Failed to retrieve user information. Please check logs.", ephemeral=True)
             return
 
+        if not user_result:
+            await ctx.response.send_message("Failed to retrieve user information. Please check logs.", ephemeral=True)
+            return
         token = user_result[0]
 
         match task_num:
@@ -1070,12 +1058,12 @@ class SubscriptionTask(Extension):
                 task_name = 'new-book-check'
                 task_command = '`/new-book-check disable_task: True`'
                 task_instruction = f'Task is now active. To disable, use **{task_command}**'
-                result = await insert_data(discord_id=ctx.author_id, channel_id=channel.id, task=task_name,
+                result = await insert_data(discord_id=ctx.user.id, channel_id=channel.id, task=task_name,
                                            server_name=server_name, token=token)
 
                 if result:
                     success = True
-                    if not self.newBookTask.running:
+                    if not self.newBookTask.is_running():
                         self.newBookTask.start()
                         logger.info('Successfully subscribed to new-book-check!')
 
@@ -1084,42 +1072,41 @@ class SubscriptionTask(Extension):
                 task_name = 'finished-book-check'
                 task_command = '`/remove-task task:finished-book-check`'
                 task_instruction = f'Task is now active. To disable, use **{task_command}**'
-                result = await insert_data(discord_id=ctx.author_id, channel_id=channel.id, task=task_name,
+                result = await insert_data(discord_id=ctx.user.id, channel_id=channel.id, task=task_name,
                                            server_name=server_name, token=token)
 
                 if result:
                     success = True
-                    if not self.finishedBookTask.running:
+                    if not self.finishedBookTask.is_running():
                         self.finishedBookTask.start()
                         logger.info('Successfully subscribed to finished-book-task!')
 
         if success:
             if color:
                 self.embedColor = await self.embed_color_selector(int(color))
-            await ctx.send(
+            await ctx.response.send_message(
                 f"Successfully setup task **{task_name}** with channel **{channel.name}**. \nInstructions: {task_instruction}",
                 ephemeral=True)
 
-            await self.get_server_name_db(discord_id=ctx.author_id)
+            await self.get_server_name_db(discord_id=ctx.user.id)
         else:
-            await ctx.send(
+            await ctx.response.send_message(
                 f"An error occurred while attempting to setup the task **{task_name}**. Most likely due to the task already being setup. "
                 f"Please visit the logs for more information.", ephemeral=True)
 
-    @check(is_owner())
-    @slash_command(name='remove-task', description="Remove an active task from the task db.")
-    @slash_option(name='task', description="Active tasks pulled from db. Autofill format: c1: task | c2: channel name.",
-                  autocomplete=True, required=True,
-                  opt_type=OptionType.STRING)
-    async def remove_task_command(self, ctx: SlashContext, task):
+    @app_commands.command(name='remove-task', description="Remove an active task from the task db.")
+    @app_commands.check(is_bot_owner)
+    @app_commands.describe(task="Active task and channel from the database")
+    async def remove_task_command(self, ctx: discord.Interaction, task: str):
         result = await remove_task_db(db_id=task)
         if result:
-            await ctx.send("Successfully removed task!", ephemeral=True)
+            await ctx.response.send_message("Successfully removed task!", ephemeral=True)
         else:
-            await ctx.send("Failed to remove task, please visit logs for additional details.", ephemeral=True)
+            await ctx.response.send_message("Failed to remove task, please visit logs for additional details.", ephemeral=True)
 
-    @slash_command(name="active-tasks", description="View active tasks related to you.")
-    async def active_tasks_command(self, ctx: SlashContext):
+    @app_commands.command(name="active-tasks", description="View active tasks related to you.")
+    async def active_tasks_command(self, ctx: discord.Interaction):
+        await ctx.response.defer(ephemeral=True)
         embeds = []
         success = False
         result = await search_task_db()
@@ -1133,47 +1120,51 @@ class SubscriptionTask(Extension):
                     embed_message = Embed(
                         title="Task",
                         description="All Currently Active Tasks. *Note: this will pull for all channels and users.*",
-                        color=ctx.author.accent_color
+                        color=ctx.user.accent_color
                     )
                     embed_message.add_field(name="Name", value=task)
                     embed_message.add_field(name="Discord Related Information", value=response)
-                    embed_message.footer = s.bookshelf_traveller_footer
+                    embed_message.set_footer(text=s.bookshelf_traveller_footer)
 
                     embeds.append(embed_message)
 
             if success:
-                paginator = Paginator.create_from_embeds(self.client, *embeds)
+                paginator = PaginationView(embeds, ctx.user.id)
                 await paginator.send(ctx, ephemeral=True)
 
         else:
-            await ctx.send("No currently active tasks found.", ephemeral=True)
+            await ctx.followup.send("No currently active tasks found.", ephemeral=True)
 
     # Autocomplete Functions ---------------------------------------------
     @task_setup.autocomplete('task')
-    async def auto_com_task(self, ctx: AutocompleteContext):
+    async def auto_com_task(self, ctx: discord.Interaction, current: str):
         """Provide task options for autocomplete."""
         choices = [
             {"name": "new-book-check", "value": "1"},
             {"name": "finished-book-check", "value": "2"}
         ]
-        await ctx.send(choices=choices)
+        return [app_commands.Choice(**choice) for choice in choices
+                if current.casefold() in choice['name'].casefold()][:25]
 
     @remove_task_command.autocomplete('task')
-    async def remove_task_auto_comp(self, ctx: AutocompleteContext):
+    async def remove_task_auto_comp(self, ctx: discord.Interaction, current: str):
         """Provide user's active tasks for autocomplete."""
         choices = []
-        result = await search_task_db(discord_id=ctx.author_id)
+        if not await self.bot.is_owner(ctx.user):
+            return []
+        result = await search_task_db(discord_id=ctx.user.id)
         if result:
             for task, channel_id, db_id, token in result:
                 channel = await self.bot.fetch_channel(channel_id)
                 if channel:
                     response = f"{task} | {channel.name}"
-                    choices.append({"name": response, "value": db_id})
-        await ctx.send(choices=choices)
+                    choices.append({"name": response[:100], "value": str(db_id)})
+        return [app_commands.Choice(**choice) for choice in choices
+                if current.casefold() in choice['name'].casefold()][:25]
 
     @task_setup.autocomplete('color')
     @newBookCheck.autocomplete('color')
-    async def color_embed_bookcheck(self, ctx: AutocompleteContext):
+    async def color_embed_bookcheck(self, ctx: discord.Interaction, current: str):
         """Provide color options for embed customization."""
         choices = []
         count = 0
@@ -1183,13 +1174,16 @@ class SubscriptionTask(Extension):
             choices.append({"name": color, "value": str(count)})
             count += 1
 
-        await ctx.send(choices=choices)
+        return [app_commands.Choice(**choice) for choice in choices
+                if current.casefold() in choice['name'].casefold()][:25]
 
     @task_setup.autocomplete('user')
-    async def user_search_task(self, ctx: AutocompleteContext):
+    async def user_search_task(self, ctx: discord.Interaction, current: str):
         """Provide stored users for task assignment autocomplete."""
         choices = []
         users_ = []
+        if not await self.bot.is_owner(ctx.user):
+            return []
         # Check if search_user_db is async or sync for compatibility
         try:
             import inspect
@@ -1209,29 +1203,26 @@ class SubscriptionTask(Extension):
                     users_.append(username)
                     choices.append({'name': username, 'value': username})
 
-        await ctx.send(choices=choices)
+        return [app_commands.Choice(**choice) for choice in choices
+                if current.casefold() in choice['name'].casefold()][:25]
 
     # Auto-start tasks on bot startup ---------------------------------
 
-    @listen()
-    async def tasks_startup(self, event: Startup):
+    @newBookTask.before_loop
+    @finishedBookTask.before_loop
+    async def wait_for_ready(self):
+        await self.bot.wait_until_ready()
+
+    async def tasks_startup(self):
         """
         Initialize tasks on bot startup if configured in database.
         Waits for database initialization before proceeding.
         """
-        # Wait for database initialization
-        max_attempts = 10
-        for attempt in range(max_attempts):
-            if task_db is not None:
-                break
-            logger.debug(f"Waiting for database initialization... attempt {attempt + 1}/{max_attempts}")
-            await asyncio.sleep(0.5)
-
-        if task_db is None:
-            logger.error("Database not initialized after waiting. Tasks will not start.")
-            return
-
-        init_msg = bool(os.getenv('INITIALIZED_MSG', False))
+        await self.bot.wait_until_ready()
+        app_info = self.bot.application
+        if app_info is None:
+            app_info = await self.bot.application_info()
+        owner = app_info.owner
 
         # Check for version updates
         version_result = await search_version_db()
@@ -1240,7 +1231,7 @@ class SubscriptionTask(Extension):
         print("Current Version: ", s.versionNumber)
         if s.versionNumber not in version_list:
             logger.warning("New version detected! To ensure this module functions properly remove any existing tasks!")
-            await event.bot.owner.send(
+            await owner.send(
                 f'New version detected! To ensure the task subscription module functions properly remove any existing tasks with command `/remove-task`! Current Version: **{s.versionNumber}**')
             await insert_version(s.versionNumber)
 
@@ -1258,9 +1249,8 @@ class SubscriptionTask(Extension):
                 logger.debug(f"Tasks db search result: {task}")
 
             # Auto-start new book check task if configured
-            if not self.newBookTask.running and task_name in task_list:
+            if not self.newBookTask.is_running() and task_name in task_list:
                 self.newBookTask.start()
-                owner = event.bot.owner
                 logger.info(
                     f"Enabling task: New Book Check on startup. Refresh rate set to {TASK_FREQUENCY} minutes.")
                 # Send debug notification if enabled
@@ -1269,7 +1259,11 @@ class SubscriptionTask(Extension):
                         f"Subscription Task db was populated, auto enabling tasks on startup. Refresh rate set to {TASK_FREQUENCY} minutes.")
 
             # Auto-start finished book check task if configured
-            if not self.finishedBookTask.running and 'finished-book-check' in task_list:
+            if not self.finishedBookTask.is_running() and 'finished-book-check' in task_list:
                 self.finishedBookTask.start()
                 logger.info(
                     f"Enabling task: Finished Book Check on startup. Refresh rate set to {TASK_FREQUENCY} minutes.")
+
+
+async def setup(bot):
+    await bot.add_cog(SubscriptionTask(bot))

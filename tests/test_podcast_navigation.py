@@ -20,10 +20,10 @@ class TestPodcastNavigation(unittest.IsolatedAsyncioTestCase):
         self.player.voice_state = Mock()
         self.player.session_update = Mock(running=True)
         self.player._build_track_audio = Mock()
-        self.enterContext(patch.dict(os.environ, bookshelfURL='https://abs.example', bookshelfToken='token'))
+        self.enterContext(patch.dict(os.environ, bookshelfURL='https://abs.example'))
+        self.enterContext(self.api.bookshelf_token_context('token'))
         self.refresh = self.enterContext(patch.object(self.api, 'bookshelf_get_podcast_episodes', new_callable=AsyncMock))
         self.close = self.enterContext(patch.object(self.api, 'bookshelf_close_session', new_callable=AsyncMock))
-        self.enterContext(patch.object(self.api, 'bookshelf_cover_image', new_callable=AsyncMock))
         self.requests = self.enterContext(patch.object(self.api, 'bookshelf_conn', new_callable=AsyncMock))
         self.requests.side_effect = self.respond
 
@@ -47,13 +47,12 @@ class TestPodcastNavigation(unittest.IsolatedAsyncioTestCase):
             (0, {'relative_move': 1}, '21'),
         ]:
             with self.subTest(move=move, feed=updated):
-                self.player.podcastEpisodes = feed('321')
-                self.player.currentEpisodeIndex = position
+                self.player.setup_podcast_context(feed('321'), position)
                 self.refresh.return_value = feed(updated)
                 self.refresh.reset_mock()
                 self.assertTrue(await self.player.move_to_podcast_episode(**move))
-                self.assertEqual(self.requests.await_args.kwargs['endpoint'], '/items/show/play/2')
                 self.refresh.assert_awaited_once_with('show')
+                self.assertEqual(self.requests.await_args.kwargs['endpoint'], '/items/show/play/2')
                 self.assertEqual(self.player.episodeId, '2')
                 self.assertEqual(self.player.currentEpisodeTitle, 'Episode 2')
                 self.assertEqual(self.player.currentEpisodeIndex, updated.index('2'))

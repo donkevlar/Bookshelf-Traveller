@@ -48,7 +48,7 @@ MULTI_USER = str2bool(os.environ.get('MULTI_USER', "True"))
 
 # Discord token
 # Mandatory
-DISCORD_API_SECRET = os.getenv("DISCORD_TOKEN")
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
 # Default search provider
 DEFAULT_PROVIDER = os.getenv("DEFAULT_PROVIDER", 'audible')

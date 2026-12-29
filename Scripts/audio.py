@@ -3,15 +3,15 @@ import os
 import shlex
 
 import pytz
-from interactions import *
+from discord import app_commands, Embed, Activity, ActivityType, SelectOption
+from discord.ext import commands, tasks
 
 import discord
-from voice_adapter import VoiceStateShim
 
 import bookshelfAPI as c
 import settings as s
 from settings import TIMEZONE
-from ui_components import get_playback_rows, create_playback_embed
+from ui_components import cover_attachments, get_playback_view, create_playback_embed
 from utils import ownership_check, is_bot_owner, check_session_control, can_control_session, add_progress_indicators
 
 import logging
@@ -45,9 +45,12 @@ def time_converter(time_sec: int) -> str:
     return f"{hours:02}:{minutes:02}:{seconds:02}"
 
 
-class AudioPlayBack(Extension):
+class AudioPlayBack(commands.Cog):
     def __init__(self, bot):
+        self.bot = bot
+        self.client = bot
         self.voice_adapter = bot.voice_adapter
+        self.voice_state = None
         # ABS Variables
         self.cover_image = ''
         self.bookItemID = ''
@@ -67,6 +70,7 @@ class AudioPlayBack(Extension):
         self.stream_started = False
         self.sessionOwner = None
         self.announcement_message = None
+        self._announcement_cover_selection = None
         self.repeat_enabled = False
         self.needs_restart = False
         # Audio Variables
@@ -114,6 +118,21 @@ class AudioPlayBack(Extension):
         self.isFirstEpisode = False
         self.isLastEpisode = False
         self.currentEpisodeTitle = ''
+
+    async def _connect_voice(self, guild_id, channel):
+        """Connect through the existing transport and retain its native client."""
+        self.voice_adapter.connect(guild_id, channel.id)
+        if not await self.voice_adapter.wait_connected(guild_id, timeout=10.0):
+            raise RuntimeError("Timed out waiting for voice connection")
+        voice = self.voice_adapter.voice_clients.get(guild_id)
+        if voice is None or not voice.is_connected():
+            raise RuntimeError("Voice transport did not provide a connected client")
+        connected_channel = voice.channel
+        if connected_channel is None or connected_channel.id != channel.id:
+            raise RuntimeError("Voice transport did not join the requested channel")
+        self.active_guild_id = guild_id
+        self.voice_state = voice
+        return voice
 
     # Tasks ---------------------------------
 
@@ -203,7 +222,7 @@ class AudioPlayBack(Extension):
             self.stream_started = False
 
             if getattr(self, 'voice_state', None):
-                await self.voice_state.play(audio)
+                self.voice_adapter.play(self.active_guild_id, audio)
             elif self.active_guild_id:
                 self.voice_adapter.play(self.active_guild_id, audio)
             else:
@@ -346,7 +365,7 @@ class AudioPlayBack(Extension):
             logger.error(f"Error building session for item {item_id}: {e}")
             raise
 
-    @Task.create(trigger=IntervalTrigger(seconds=updateFrequency))
+    @tasks.loop(seconds=updateFrequency)
     async def session_update(self):
         # Check for restart flag
         if self.needs_restart:
@@ -356,7 +375,7 @@ class AudioPlayBack(Extension):
             if restart_success and self.voice_state:
                 try:
                     self.voice_state.stop()
-                    await self.voice_state.play(self.audioObj)
+                    self.voice_adapter.play(self.active_guild_id, self.audioObj)
                     # Task continues running normally
                 except Exception as e:
                     logger.error(f"Error starting playback after restart: {e}")
@@ -490,6 +509,7 @@ class AudioPlayBack(Extension):
 
             # Update announcement message if it exists  
             if self.announcement_message and self.context_voice_channel:
+                announcement = self.announcement_message
                 try:
                     voice_channel = self.context_voice_channel
                     guild_name = self.announcement_message.guild.name if self.announcement_message.guild else "Unknown Server"
@@ -506,16 +526,36 @@ class AudioPlayBack(Extension):
                                                                       seconds=10))
 
                     if (now - last_update).total_seconds() >= 10:
-                        updated_announcement = await self.announcement_message.edit(embed=updated_embed)
-                        self.announcement_message = updated_announcement
-                        self._last_patch_timestamps[msg_id] = now
-                        logger.debug("Updated announcement card")
+                        announcement = self.announcement_message
+                        selection = (self.sessionID, self.bookItemID, getattr(self, 'episodeId', None), msg_id)
+                        attachments = []
+                        try:
+                            attachments = await cover_attachments(
+                                selection[1], updated_embed, announcement.attachments,
+                                fetch_missing=self._announcement_cover_selection != selection)
+                            if (self.announcement_message is not announcement or
+                                    selection[:3] != (self.sessionID, self.bookItemID, getattr(self, 'episodeId', None))):
+                                return
+                            updated_announcement = await announcement.edit(
+                                embed=updated_embed, attachments=attachments)
+                            if (self.announcement_message is announcement and
+                                    selection[:3] == (self.sessionID, self.bookItemID, getattr(self, 'episodeId', None))):
+                                self.announcement_message = updated_announcement
+                                self._announcement_cover_selection = selection
+                                self._last_patch_timestamps[msg_id] = now
+                                logger.debug("Updated announcement card")
+                        finally:
+                            for attachment in attachments:
+                                if isinstance(attachment, discord.File):
+                                    attachment.close()
+                                    attachment.fp.close()
 
                 except Exception as e:
                     logger.warning(f"Failed to update announcement card: {e}")
-                    if "Unknown Message" in str(e) or "Not Found" in str(e) or "404" in str(e):
+                    if isinstance(e, discord.NotFound) and self.announcement_message is announcement:
                         logger.info("Announcement message no longer exists, clearing reference")
                         self.announcement_message = None
+                        self._announcement_cover_selection = None
 
         except Exception as e:
             logger.error(f"Unhandled error in session_update task: {e}")
@@ -536,11 +576,9 @@ class AudioPlayBack(Extension):
                               expected_pause_generation=None):
         """Cleanup method that handles all session ending scenarios"""
         session = expected_session if expected_session is not None else self._session_snapshot()
-
         def still_current():
             return self._session_matches(session, expected_state,
                                          pause_generation=expected_pause_generation)
-
         if not still_current():
             return False
         voice_state = getattr(self, 'voice_state', None)
@@ -578,13 +616,13 @@ class AudioPlayBack(Extension):
                 )
                 stopped_embed.add_field(name="📊 Session Summary", value=playback_summary, inline=False)
 
-                # Keep the cover image
-                if self.cover_image:
-                    stopped_embed.add_image(self.cover_image)
+                stopped_embed.set_footer(text=f"{s.bookshelf_traveller_footer} | Playback Ended")
 
-                stopped_embed.footer = f"{s.bookshelf_traveller_footer} | Playback Ended"
-
-                await self.announcement_message.edit(embed=stopped_embed)
+                announcement = self.announcement_message
+                attachments = await cover_attachments(
+                    self.bookItemID, stopped_embed,
+                    getattr(announcement, 'attachments', ()), fetch_missing=False)
+                await announcement.edit(embed=stopped_embed, attachments=attachments)
                 logger.debug("Updated announcement card to stopped state with summary")
             except Exception as e:
                 logger.debug(f"Error updating announcement card: {e}")
@@ -593,11 +631,11 @@ class AudioPlayBack(Extension):
             return False
 
         # Stop tasks
-        if self.session_update.running:
+        if self.session_update.is_running():
             self.session_update.stop()
             logger.debug("Stopped session_update task")
 
-        if self.auto_kill_session.running:
+        if self.auto_kill_session.is_running():
             self.auto_kill_session.stop()
             logger.debug("Stopped auto_kill_session task")
 
@@ -625,6 +663,11 @@ class AudioPlayBack(Extension):
         try:
             if voice_state:
                 await voice_state.disconnect()
+                # Retire the adapter's entry only for the client captured by
+                # this session; never disconnect a replacement connection.
+                if (guild_id is not None
+                        and self.voice_adapter.voice_clients.get(guild_id) is voice_state):
+                    self.voice_adapter.disconnect(guild_id)
                 logger.debug("Disconnected from voice channel")
             elif guild_id:
                 self.voice_adapter.disconnect(guild_id)
@@ -719,11 +762,20 @@ class AudioPlayBack(Extension):
 
         return True
 
+    def _start_session_update(self):
+        if self.session_update.is_running():
+            self.session_update.restart()
+        else:
+            self.session_update.start()
+
     def _start_inactivity_timer(self):
         self._pause_generation += 1
-        self.auto_kill_session.restart(self._pause_generation)
+        if self.auto_kill_session.is_running():
+            self.auto_kill_session.restart(self._pause_generation)
+        else:
+            self.auto_kill_session.start(self._pause_generation)
 
-    @Task.create(trigger=IntervalTrigger(minutes=4))
+    @tasks.loop(minutes=4)
     async def auto_kill_session(self, pause_generation=None):
         if pause_generation is None:
             pause_generation = self._pause_generation
@@ -739,21 +791,33 @@ class AudioPlayBack(Extension):
 
             chan_msg = await channel.send(
                 f"Current playback of **{paused_title}** will be stopped in **60 seconds** if no activity occurs.")
-            if self._session_matches(paused_session, 'paused', pause_generation=pause_generation):
-                await asyncio.sleep(60)
+            try:
+                if self._session_matches(paused_session, 'paused', pause_generation=pause_generation):
+                    await asyncio.sleep(60)
 
-            if self._session_matches(paused_session, 'paused', pause_generation=pause_generation):
-                await chan_msg.edit(
-                    content=f'Current playback of **{paused_title}** has been stopped due to inactivity.')
-                if await self.cleanup_session('inactivity timeout', expected_session=paused_session,
-                                              expected_state='paused',
-                                              expected_pause_generation=pause_generation):
-                    return
-            logger.debug("Session resumed or replaced, deleting inactivity warning")
-            await chan_msg.delete()
-            if (self._session_matches(paused_session, pause_generation=pause_generation)
-                    and self.play_state != 'paused'):
-                self.auto_kill_session.stop()
+                if self._session_matches(paused_session, 'paused', pause_generation=pause_generation):
+                    await chan_msg.edit(
+                        content=f'Current playback of **{paused_title}** has been stopped due to inactivity.')
+                    if await self.cleanup_session('inactivity timeout', expected_session=paused_session,
+                                                  expected_state='paused',
+                                                  expected_pause_generation=pause_generation):
+                        return
+                logger.debug("Session resumed or replaced, deleting inactivity warning")
+                await chan_msg.delete()
+                if (self._session_matches(paused_session, pause_generation=pause_generation)
+                        and self.play_state != 'paused'):
+                    self.auto_kill_session.stop()
+            except asyncio.CancelledError:
+                try:
+                    await chan_msg.delete()
+                except discord.HTTPException as error:
+                    logger.warning("Could not remove cancelled inactivity warning: %s", error)
+                raise
+
+    @auto_kill_session.before_loop
+    async def _wait_inactivity_interval(self):
+        loop = self.auto_kill_session
+        await asyncio.sleep(loop.seconds + 60 * loop.minutes + 3600 * loop.hours)
 
     async def restart_media_from_beginning(self):
         """
@@ -947,7 +1011,7 @@ class AudioPlayBack(Extension):
                     logger.info("Reached final chapter with repeat enabled - restarting book")
 
                     # Stop the session update task before restart
-                    if self.session_update.running:
+                    if self.session_update.is_running():
                         self.session_update.stop()
 
                     # Handle restart directly
@@ -974,7 +1038,7 @@ class AudioPlayBack(Extension):
                             self.newChapterTitle = 'Chapter 1'
 
                         # Restart the session update task
-                        self.session_update.start()
+                        self._start_session_update()
                         self.found_next_chapter = True
                         return
                     else:
@@ -985,10 +1049,10 @@ class AudioPlayBack(Extension):
 
                 elif self.seriesAutoplay and self.currentSeries and not self.isLastBookInSeries:
                     logger.info(
-                        "Reached final chapter - moving to next book in series")  # Stop the session update task before moving to next book                                             if self.session_update.running:
+                        "Reached final chapter - moving to next book in series")  # Stop the session update task before moving to next book                                             if self.session_update.is_running():
 
                     # Stop the session update task before moving to next book
-                    if self.session_update.running:
+                    if self.session_update.is_running():
                         self.session_update.stop()
 
                     # Mark the book as complete
@@ -1090,7 +1154,7 @@ class AudioPlayBack(Extension):
             except Exception as e:
                 logger.error(f"Error verifying chapter info: {e}")
 
-            self.session_update.start()
+            self._start_session_update()
             self.found_next_chapter = True
 
         except (TypeError, ValueError) as e:
@@ -1167,16 +1231,18 @@ class AudioPlayBack(Extension):
         )
 
     # Audio Core Functions
+    @check_session_control("start")
     async def _play_audio_core(self, ctx, book, startover=False, episode=1):
-        if not self.bot.is_ready or not ctx.author.voice:
-            await ctx.send(content="Bot is not ready or author not in voice channel, please try again later.",
+        if not self.bot.is_ready() or not ctx.user.voice:
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Bot is not ready or author not in voice channel, please try again later.",
                            ephemeral=True)
             return
 
         logger.info(f"executing command /play")
 
         # Defer the response right away to prevent "interaction already responded to" errors
-        await ctx.defer(ephemeral=True)
+        if not ctx.response.is_done():
+            await ctx.response.defer(ephemeral=True)
 
         # Handle 'random' book selection here
         random_selected = False
@@ -1189,7 +1255,7 @@ class AudioPlayBack(Extension):
                 logger.info(f"Total Title Count: {titles_count}")
 
                 if titles_count == 0:
-                    await ctx.send(content="No books found in your library to play randomly.", ephemeral=True)
+                    await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="No books found in your library to play randomly.", ephemeral=True)
                     return
 
                 random_title_index = random.randint(0, titles_count - 1)
@@ -1201,7 +1267,7 @@ class AudioPlayBack(Extension):
                 logger.info(f'Surprise! {random_book_title} has been selected to play')
             except Exception as e:
                 logger.error(f"Error selecting random book: {e}")
-                await ctx.send(content="Error selecting a random book. Please try again.", ephemeral=True)
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Error selecting a random book. Please try again.", ephemeral=True)
                 return
 
         try:
@@ -1214,18 +1280,18 @@ class AudioPlayBack(Extension):
                 item_id=book)
 
             if current_chapter is None and not isPodcast:
-                await ctx.send(content="Error retrieving chapter information. The item may be invalid or inaccessible.",
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Error retrieving chapter information. The item may be invalid or inaccessible.",
                                ephemeral=True)
                 return
 
             if bookFinished and not startover:
-                await ctx.send(
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(
                     content="This book is marked as finished. Use the `startover: True` option to play it from the beginning.",
                     ephemeral=True)
                 return
 
             if self.activeSessions >= 1:
-                await ctx.send(
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(
                     content=f"Bot can only play one session at a time, please stop your other active session and try again! Current session owner: {self.sessionOwner}",
                     ephemeral=True)
                 return
@@ -1279,19 +1345,16 @@ class AudioPlayBack(Extension):
                         self.currentChapter = None
                         self.currentChapterTitle = 'No Chapters'
 
-            # Get Book Cover URL
-            cover_image = await c.bookshelf_cover_image(book)
-
             # Retrieve current user information
             username, user_type, user_locked = await c.bookshelf_auth_test()
 
             # ABS User Vars
             self.username = username
             self.user_type = user_type
-            self.cover_image = cover_image
+            self.cover_image = ''
 
             # Session Vars
-            self.sessionOwner = ctx.author.username
+            self.sessionOwner = ctx.user.name
             self.current_playback_time = 0
             self.audio_context = ctx
             self.active_guild_id = ctx.guild_id
@@ -1323,7 +1386,7 @@ class AudioPlayBack(Extension):
             else:
                 display_chapter = self.currentChapterTitle
 
-            embed_message = self.modified_message(color=ctx.author.accent_color, chapter=display_chapter)
+            embed_message = self.modified_message(color=ctx.user.accent_color, chapter=display_chapter)
 
             # check if bot currently connected to voice
             if not getattr(self, "voice_state", None):
@@ -1331,19 +1394,11 @@ class AudioPlayBack(Extension):
                 try:
                     # Connect to voice channel and start task
                     guild_id = ctx.guild.id
-                    channel = ctx.author.voice.channel
+                    channel = ctx.user.voice.channel
 
-                    self.voice_adapter.connect(guild_id, channel.id)
+                    await self._connect_voice(guild_id, channel)
 
-                    self.voice_state = VoiceStateShim(
-                        self.voice_adapter,
-                        guild_id,
-                        channel
-                    )
-
-                    self.active_guild_id = guild_id
-
-                    self.session_update.start()
+                    self._start_session_update()
 
                     # Customize message based on media type and options
                     if isPodcast:
@@ -1360,47 +1415,57 @@ class AudioPlayBack(Extension):
                             start_message += "!"
 
                     # Stop auto kill session task
-                    if self.auto_kill_session.running:
+                    if self.auto_kill_session.is_running():
                         self.auto_kill_session.stop()
 
-                    self.audio_message = await ctx.send(
-                        content=start_message,
-                        embed=embed_message,
-                        components=self.get_current_playback_buttons()
-                    )
+                    files = []
+                    try:
+                        files = await cover_attachments(book, embed_message)
+                    except Exception:
+                        embed_message.set_image(url=None)
+                        logger.warning("Could not load playback artwork", exc_info=True)
+                    try:
+                        self.audio_message = await ctx.followup.send(
+                            wait=True,
+                            content=start_message,
+                            embed=embed_message,
+                            files=files,
+                            view=self.get_current_playback_buttons()
+                        )
+                    finally:
+                        for file in files:
+                            file.close()
+                            file.fp.close()
 
                     logger.info(
                         f"Created audio message with ID: {self.audio_message.id} in channel: {self.audio_message.channel.id}")
                     # Store reference to voice channel for updates
-                    self.context_voice_channel = ctx.author.voice.channel
+                    self.context_voice_channel = ctx.user.voice.channel
 
                     logger.info(f"Beginning audio stream" + (" from the beginning" if startover else ""))
-
-                    if not self.voice_adapter.wait_connected(guild_id, timeout=10.0):
-                        raise RuntimeError("Timed out waiting for voice connection")
 
                     self.activeSessions += 1
 
                     # Set appropriate presence
                     if isPodcast:
-                        await self.client.change_presence(activity=Activity.create(name=f"🎙️ {self.bookTitle}",
-                                                                                   type=ActivityType.LISTENING))
+                        await self.client.change_presence(activity=Activity(name=f"🎙️ {self.bookTitle}",
+                                                                                   type=ActivityType.listening))
                     else:
-                        await self.client.change_presence(activity=Activity.create(name=f"{self.bookTitle}",
-                                                                                   type=ActivityType.LISTENING))
+                        await self.client.change_presence(activity=Activity(name=f"{self.bookTitle}",
+                                                                                   type=ActivityType.listening))
 
                     # Start audio playback
-                    await self.voice_state.play(audio)
+                    self.voice_adapter.play(self.active_guild_id, audio)
 
                 except Exception as e:
                     # Stop Any Associated Tasks
-                    if self.session_update.running:
+                    if self.session_update.is_running():
                         self.session_update.stop()
                     # Close ABS session
                     await c.bookshelf_close_session(sessionID)
                     # Cleanup discord interactions
                     if getattr(self, "voice_state", None):
-                        await ctx.author.voice.channel.disconnect()
+                        self.voice_adapter.disconnect(guild_id)
                     if audio:
                         audio.cleanup()
                     self.audio_message = None
@@ -1408,109 +1473,97 @@ class AudioPlayBack(Extension):
                     self.context_voice_channel = None
 
                     logger.error(f"Error starting playback: {e}")
-                    await ctx.send(content=f"Error starting playback: {str(e)}")
+                    await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content=f"Error starting playback: {str(e)}")
 
             else:
                 # voice_state already exists -> must still start playback
                 guild_id = ctx.guild.id
-                channel = ctx.author.voice.channel
+                channel = ctx.user.voice.channel
 
-                self.voice_adapter.connect(guild_id, channel.id)
-                if not self.voice_adapter.wait_connected(guild_id, timeout=10.0):
-                    raise RuntimeError("Timed out waiting for voice connection")
+                await self._connect_voice(guild_id, channel)
 
-                self.voice_state = VoiceStateShim(self.voice_adapter, guild_id, channel)
-                self.active_guild_id = guild_id
-
-                if not self.session_update.running:
-                    self.session_update.start()
+                if not self.session_update.is_running():
+                    self._start_session_update()
 
                 self.activeSessions += 1
 
-                await self.client.change_presence(activity=Activity.create(
+                await self.client.change_presence(activity=Activity(
                     name=f"🎙️ {self.bookTitle}",
-                    type=ActivityType.LISTENING
+                    type=ActivityType.listening
                 ))
 
-                await self.voice_state.play(audio)
+                self.voice_adapter.play(self.active_guild_id, audio)
 
         except Exception as e:
             logger.error(f"Unhandled error in play_audio: {e}")
-            await ctx.send(content=f"An error occurred while trying to play this content: {str(e)}", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content=f"An error occurred while trying to play this content: {str(e)}", ephemeral=True)
 
     # Commands --------------------------------
 
     # Main play command, place class variables here since this is required to play audio
-    @slash_command(name="play", description="Play audio from AudiobookShelf", dm_permission=False)
-    @slash_option(name="book", description="Enter a book title or 'random' for a surprise", required=True,
-                  opt_type=OptionType.STRING,
-                  autocomplete=True)
-    @slash_option(name="startover",
-                  description="Start the book from the beginning instead of resuming",
-                  opt_type=OptionType.BOOLEAN)
-    @slash_option(name="episode",
-                  description="For podcasts: episode number to play (1 = newest, 2 = second newest, etc.)",
-                  opt_type=OptionType.INTEGER,
-                  min_value=1)
-    @check_session_control("start")
-    async def play_audio(self, ctx: SlashContext, book: str, startover=False, episode=1):
+    @app_commands.command(name="play", description="Play audio from AudiobookShelf")
+    @app_commands.guild_only()
+    @app_commands.describe(book="Enter a book title or 'random' for a surprise")
+    @app_commands.describe(startover="Start the book from the beginning instead of resuming")
+    @app_commands.describe(episode="For podcasts: episode number to play (1 = newest, 2 = second newest, etc.)")
+    async def play_audio(self, ctx: discord.Interaction, book: str, startover: bool = False, episode: app_commands.Range[int, 1] = 1):
         await self._play_audio_core(ctx, book, startover, episode)
 
     # Pause audio, stops tasks, keeps session active.
-    @slash_command(name="pause", description="pause audio", dm_permission=False)
+    @app_commands.command(name="pause", description="pause audio")
+    @app_commands.guild_only()
     @check_session_control()
-    async def pause_audio(self, ctx):
+    async def pause_audio(self, ctx: discord.Interaction):
         if getattr(self, "voice_state", None):
-            await ctx.send("Pausing Audio", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Pausing Audio", ephemeral=True)
             logger.info(f"executing command /pause")
             self.voice_state.pause()
             logger.info("Pausing Audio")
             self.play_state = 'paused'
             # Stop Any Tasks Running and start autokill task
-            if self.session_update.running:
+            if self.session_update.is_running():
                 self.session_update.stop()
             self._start_inactivity_timer()
         else:
-            await ctx.send(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
 
     # Resume Audio, restarts tasks, session is kept open
-    @slash_command(name="resume", description="resume audio", dm_permission=False)
+    @app_commands.command(name="resume", description="resume audio")
+    @app_commands.guild_only()
     @check_session_control()
-    async def resume_audio(self, ctx):
+    async def resume_audio(self, ctx: discord.Interaction):
         if getattr(self, "voice_state", None):
             if self.sessionID != "":
-                await ctx.send("Resuming Audio", ephemeral=True)
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Resuming Audio", ephemeral=True)
                 logger.info(f"executing command /resume")
                 # Resume Audio Stream
                 self.voice_state.resume()
                 logger.info("Resuming Audio")
                 # Stop auto kill session task and start session
-                if self.auto_kill_session.running:
+                if self.auto_kill_session.is_running():
                     logger.info("Stopping auto kill session backend task.")
                     self.auto_kill_session.stop()
                 self.play_state = 'playing'
-                self.session_update.start()
+                self._start_session_update()
             else:
-                await ctx.send(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
 
-    @slash_command(name="change-chapter", description="Navigate to a specific chapter or use next/previous.",
-                   dm_permission=False)
-    @slash_option(name="option", description="Select 'next', 'previous', or enter a chapter number",
-                  opt_type=OptionType.STRING,
-                  autocomplete=True, required=True)
+    @app_commands.command(name="change-chapter", description="Navigate to a specific chapter or use next/previous.")
+    @app_commands.guild_only()
+    @app_commands.describe(option="Select 'next', 'previous', or enter a chapter number")
     @check_session_control()
-    async def change_chapter(self, ctx, option: str):
+    async def change_chapter(self, ctx: discord.Interaction, option: str):
         if not getattr(self, "voice_state", None):
-            await ctx.send(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
             return
 
         if self.isPodcast:
-            await ctx.send(content="Item type is not book, chapter skip disabled", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Item type is not book, chapter skip disabled", ephemeral=True)
             return
 
         # Check if we have chapter data
         if not self.currentChapter or not self.chapterArray:
-            await ctx.send(content="This book doesn't have chapter information. Chapter navigation is not available.",
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="This book doesn't have chapter information. Chapter navigation is not available.",
                            ephemeral=True)
             return
 
@@ -1527,7 +1580,7 @@ class AudioPlayBack(Extension):
             # Validate chapter number (1-based input, convert to 0-based index)
             if not self.chapterArray or target_chapter_num < 1 or target_chapter_num > len(self.chapterArray):
                 chapter_count = len(self.chapterArray) if self.chapterArray else 0
-                await ctx.send(content=f"Invalid chapter number. This book has {chapter_count} chapters. "
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content=f"Invalid chapter number. This book has {chapter_count} chapters. "
                                        f"Please enter a number between 1 and {chapter_count}.",
                                ephemeral=True)
                 return
@@ -1536,11 +1589,11 @@ class AudioPlayBack(Extension):
             await self.move_chapter(target_index=target_index)
             operation_desc = f"Chapter {target_chapter_num}"
         else:
-            await ctx.send(content="Invalid option. Use 'next', 'previous', or enter a chapter number.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Invalid option. Use 'next', 'previous', or enter a chapter number.", ephemeral=True)
             return
 
         # Stop auto kill session task
-        if self.auto_kill_session.running:
+        if self.auto_kill_session.is_running():
             logger.info("Stopping auto kill session backend task.")
             self.auto_kill_session.stop()
 
@@ -1548,64 +1601,65 @@ class AudioPlayBack(Extension):
         session_was_cleaned_up = not self.sessionID
 
         if self.found_next_chapter:
-            await ctx.send(content=f"Moving to {operation_desc}: {self.newChapterTitle}", ephemeral=True)
-            await self.voice_state.play(self.audioObj)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content=f"Moving to {operation_desc}: {self.newChapterTitle}", ephemeral=True)
+            self.voice_adapter.play(self.active_guild_id, self.audioObj)
         elif session_was_cleaned_up:
             # Book completed or restarted - this is success, not failure
-            await ctx.send(content="📚 Book completed!", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="📚 Book completed!", ephemeral=True)
         else:
             # Actual navigation failure
-            await ctx.send(content=f"Cannot navigate to {operation_desc}.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content=f"Cannot navigate to {operation_desc}.", ephemeral=True)
 
         # Reset variable
         self.found_next_chapter = False
 
-    @slash_command(name="volume", description="change the volume for the bot", dm_permission=False)
-    @slash_option(name="volume", description="Must be between 1 and 100", required=False, opt_type=OptionType.INTEGER)
+    @app_commands.command(name="volume", description="change the volume for the bot")
+    @app_commands.guild_only()
+    @app_commands.describe(volume="Must be between 1 and 100")
     @check_session_control()
-    async def volume_adjuster(self, ctx, volume=-1):
+    async def volume_adjuster(self, ctx: discord.Interaction, volume: int = -1):
         if getattr(self, "voice_state", None):
             audio = self.audioObj
 
             if volume == -1:
                 status = "muted" if self.volume == 0 else f"{self.volume * 100}%"
-                await ctx.send(content=f"Volume currently set to: {status}", ephemeral=True)
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content=f"Volume currently set to: {status}", ephemeral=True)
             elif 0 <= volume <= 100:
                 volume_float = float(volume / 100)
                 audio.volume = volume_float
                 self.volume = audio.volume
                 status = "muted" if volume == 0 else f"{volume}%"
-                await ctx.send(content=f"Volume set to: {status}", ephemeral=True)
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content=f"Volume set to: {status}", ephemeral=True)
             else:
-                await ctx.send(content=f"Invalid Entry", ephemeral=True)
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content=f"Invalid Entry", ephemeral=True)
         else:
-            await ctx.send(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
 
-    @slash_command(name="stop", description="Will disconnect from the voice channel and stop audio.",
-                   dm_permission=False)
+    @app_commands.command(name="stop", description="Will disconnect from the voice channel and stop audio.")
+    @app_commands.guild_only()
     @check_session_control()
-    async def stop_audio(self, ctx: SlashContext):
+    async def stop_audio(self, ctx: discord.Interaction):
         guild_has_voice = ctx.guild and ctx.guild.id in self.voice_adapter.voice_clients
         if getattr(self, "voice_state", None) or guild_has_voice:
             logger.info(f"executing command /stop")
-            await ctx.send(content="Stopping playback.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Stopping playback.", ephemeral=True)
             await self.cleanup_session("manual stop command")
         else:
-            await ctx.send(content="Not connected to voice.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Not connected to voice.", ephemeral=True)
 
-    @slash_command(name="close-all-sessions",
-                   description="DEBUGGING PURPOSES, close all active ABS sessions. Takes up to 60 seconds.",
-                   dm_permission=False)
-    @slash_option(name="max_items", description="max number of items to attempt to close, default=100",
-                  opt_type=OptionType.INTEGER)
-    @check(is_bot_owner)
-    async def close_active_sessions(self, ctx, max_items=50):
+    @app_commands.command(name="close-all-sessions",
+                   description="DEBUGGING PURPOSES, close all active ABS sessions. Takes up to 60 seconds.")
+    @app_commands.guild_only()
+    @app_commands.describe(max_items="max number of items to attempt to close, default=100")
+    @app_commands.check(is_bot_owner)
+    async def close_active_sessions(self, ctx: discord.Interaction, max_items: int = 50):
         # Wait for task to complete
-        await ctx.defer()
+        if not ctx.response.is_done():
+            await ctx.response.defer()
 
         # Add warning if there's active playback
         if self.activeSessions > 0 and self.sessionID:
-            await ctx.send(
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(
                 "⚠️ **WARNING**: You have active audio playback running. "
                 "This command will close the ABS session, which means:\n"
                 "• Audio will continue playing but won't sync progress\n"
@@ -1616,40 +1670,64 @@ class AudioPlayBack(Extension):
 
         openSessionCount, closedSessionCount, failedSessionCount = await c.bookshelf_close_all_sessions(max_items)
 
-        await ctx.send(content=f"Result of attempting to close sessions. success: {closedSessionCount}, "
+        await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content=f"Result of attempting to close sessions. success: {closedSessionCount}, "
                                f"failed: {failedSessionCount}, total: {openSessionCount}", ephemeral=True)
 
-    @slash_command(name='refresh', description='re-sends your current playback card.')
+    @app_commands.command(name='refresh', description='re-sends your current playback card.')
     @check_session_control()
-    async def refresh_play_card(self, ctx: SlashContext):
+    async def refresh_play_card(self, ctx: discord.Interaction):
         if getattr(self, "voice_state", None):
+            selected_session = self._session_snapshot()
+            selected_item = self.bookItemID
+            selected_chapter = self.currentChapterTitle
+            if not ctx.response.is_done():
+                await ctx.response.defer(ephemeral=True)
             try:
                 current_chapter, chapter_array, bookFinished, isPodcast = await c.bookshelf_get_current_chapter(
-                    self.bookItemID)
-                self.currentChapterTitle = current_chapter.get('title')
+                    selected_item)
+                selected_chapter = current_chapter.get('title')
             except Exception as e:
                 logger.error(f"Error trying to fetch chapter title. {e}")
 
-            embed_message = self.modified_message(color=ctx.author.accent_color, chapter=self.currentChapterTitle)
-            await ctx.send(embed=embed_message, components=self.get_current_playback_buttons(), ephemeral=True)
+            if not self._session_matches(selected_session) or self.bookItemID != selected_item:
+                await ctx.followup.send("Playback changed before the card was ready. Please try again.", ephemeral=True)
+                return
+            self.currentChapterTitle = selected_chapter
+            embed_message = self.modified_message(color=ctx.user.accent_color, chapter=selected_chapter)
+            files = []
+            try:
+                files = await cover_attachments(selected_item, embed_message)
+            except Exception:
+                embed_message.set_image(url=None)
+                logger.warning("Could not load playback card artwork", exc_info=True)
+            try:
+                if not self._session_matches(selected_session) or self.bookItemID != selected_item:
+                    await ctx.followup.send("Playback changed before the card was ready. Please try again.", ephemeral=True)
+                    return
+                await ctx.followup.send(embed=embed_message, files=files,
+                                        view=self.get_current_playback_buttons(), ephemeral=True)
+            finally:
+                for file in files:
+                    file.close()
+                    file.fp.close()
         else:
-            return await ctx.send("Bot not in voice channel or an error has occured. Please try again later!",
+            return await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Bot not in voice channel or an error has occured. Please try again later!",
                                   ephemeral=True)
 
-    @slash_command(name="toggle-series-autoplay", description="Toggle automatic series progression on/off")
+    @app_commands.command(name="toggle-series-autoplay", description="Toggle automatic series progression on/off")
     @check_session_control()
-    async def toggle_series_autoplay(self, ctx: SlashContext):
+    async def toggle_series_autoplay(self, ctx: discord.Interaction):
         if not self.voice_state or self.play_state == 'stopped':
-            await ctx.send("No active playback session found.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("No active playback session found.", ephemeral=True)
             return
 
         if self.isPodcast:
-            await ctx.send("This command is for book series. Use `/toggle-podcast-autoplay` for podcasts.",
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("This command is for book series. Use `/toggle-podcast-autoplay` for podcasts.",
                            ephemeral=True)
             return
 
         if not self.currentSeries:
-            await ctx.send("Current book is not part of a series.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Current book is not part of a series.", ephemeral=True)
             return
 
         self.seriesAutoplay = not self.seriesAutoplay
@@ -1661,17 +1739,17 @@ class AudioPlayBack(Extension):
             total_books = len(self.seriesList)
             series_info = f"\nCurrently playing book {current_pos}/{total_books} in '{self.currentSeries['name']}'"
 
-        await ctx.send(f"Series auto-progression {status}.{series_info}", ephemeral=True)
+        await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(f"Series auto-progression {status}.{series_info}", ephemeral=True)
 
-    @slash_command(name="toggle-podcast-autoplay", description="Toggle automatic podcast episode progression on/off")
+    @app_commands.command(name="toggle-podcast-autoplay", description="Toggle automatic podcast episode progression on/off")
     @check_session_control()
-    async def toggle_podcast_autoplay(self, ctx: SlashContext):
+    async def toggle_podcast_autoplay(self, ctx: discord.Interaction):
         if not self.voice_state or self.play_state == 'stopped':
-            await ctx.send("No active playback session found.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("No active playback session found.", ephemeral=True)
             return
 
         if not self.isPodcast:
-            await ctx.send("This command is for podcasts. Use `/toggle-series-autoplay` for book series.",
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("This command is for podcasts. Use `/toggle-series-autoplay` for book series.",
                            ephemeral=True)
             return
 
@@ -1684,17 +1762,23 @@ class AudioPlayBack(Extension):
             total_episodes = len(self.podcastEpisodes)
             episode_info = f"\nCurrently playing episode {current_pos}/{total_episodes}"
 
-        await ctx.send(f"Podcast auto-progression {status}.{episode_info}", ephemeral=True)
+        await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(f"Podcast auto-progression {status}.{episode_info}", ephemeral=True)
 
-    @slash_command(name="series-info", description="Show information about the current series")
-    async def series_info_command(self, ctx: SlashContext):
+    @app_commands.command(name="series-info", description="Show information about the current series")
+    async def series_info_command(self, ctx: discord.Interaction):
         if not self.voice_state or self.play_state == 'stopped':
-            await ctx.send("No active playback session found.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("No active playback session found.", ephemeral=True)
             return
 
         if not self.currentSeries:
-            await ctx.send("Current book is not part of a series.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Current book is not part of a series.", ephemeral=True)
             return
+
+        selected_session = self._session_snapshot()
+        selected_item = self.bookItemID
+        selected_title = self.bookTitle
+        if not ctx.response.is_done():
+            await ctx.response.defer(ephemeral=True)
 
         series_name = self.currentSeries['name']
         current_book = self.seriesIndex + 1 if self.seriesIndex is not None else "?"
@@ -1727,11 +1811,11 @@ class AudioPlayBack(Extension):
         embed = Embed(
             title=f"📚 Series: {series_name}",
             description=f"Currently playing book {current_book} of {total_books}",
-            color=ctx.author.accent_color
+            color=ctx.user.accent_color
         )
 
         series_details = (
-            f"**Current Book:** {self.bookTitle}\n"
+            f"**Current Book:** {selected_title}\n"
             f"{prev_book_info}"
             f"{next_book_info}"
             f"**Auto-progression:** {auto_progression}"
@@ -1739,40 +1823,57 @@ class AudioPlayBack(Extension):
 
         embed.add_field(name="Series Information", value=series_details, inline=False)
 
-        if self.cover_image:
-            embed.add_image(self.cover_image)
+        embed.set_footer(text=f"{s.bookshelf_traveller_footer} | Series Info")
 
-        embed.footer = f"{s.bookshelf_traveller_footer} | Series Info"
+        files = []
+        try:
+            files = await cover_attachments(selected_item, embed)
+        except Exception:
+            embed.set_image(url=None)
+            logger.warning("Could not load series information artwork", exc_info=True)
+        try:
+            if not self._session_matches(selected_session) or self.bookItemID != selected_item:
+                await ctx.followup.send("Playback changed before the series information was ready.", ephemeral=True)
+                return
+            await ctx.followup.send(embed=embed, files=files, ephemeral=True)
+        finally:
+            for file in files:
+                file.close()
+                file.fp.close()
 
-        await ctx.send(embed=embed, ephemeral=True)
-
-    @slash_command(name="announce", description="Create a public announcement card for the current playback session")
+    @app_commands.command(name="announce", description="Create a public announcement card for the current playback session")
     @check_session_control("announce")
-    async def announce_playback(self, ctx: SlashContext):
+    async def announce_playback(self, ctx: discord.Interaction):
         """
         Creates a public (non-ephemeral) playbook card to invite others to join the listening session.
         Available to bot owner and the user who started the current playback session.
         """
         if not self.voice_state or self.play_state == 'stopped':
-            await ctx.send("No active playback session found. Start playing audio first.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("No active playback session found. Start playing audio first.", ephemeral=True)
             return
 
         # Get current voice channel
         voice_channel = self.voice_state.channel
         if not voice_channel:
-            await ctx.send("Unable to determine current voice channel.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Unable to determine current voice channel.", ephemeral=True)
             return
+
+        selected_session = self._session_snapshot()
+        selected_item = self.bookItemID
+        selected_title = self.bookTitle
+        if not ctx.response.is_done():
+            await ctx.response.defer(ephemeral=False)
 
         # Create the announcement embed
         embed_message = self.create_announcement_embed(voice_channel, ctx.guild.name)
 
         try:
             # Get detailed information
-            item_details = await c.bookshelf_get_item_details(self.bookItemID)
+            item_details = await c.bookshelf_get_item_details(selected_item)
             logger.info(f"Item details for announcement: {item_details}")
 
             # Build announcement message
-            announcement_parts = ["📢 **Now Playing:**", f"**{self.bookTitle}**"]
+            announcement_parts = ["📢 **Now Playing:**", f"**{selected_title}**"]
 
             if self.isPodcast:
                 # For podcasts, get podcast title and author
@@ -1780,7 +1881,7 @@ class AudioPlayBack(Extension):
                 logger.info(f"Podcast author from item_details: '{podcast_author}'")
 
                 # Get the actual podcast title (not episode title)
-                podcast_endpoint = f"/items/{self.bookItemID}"
+                podcast_endpoint = f"/items/{selected_item}"
                 podcast_response = await c.bookshelf_conn(GET=True, endpoint=podcast_endpoint)
                 if podcast_response.status_code == 200:
                     podcast_data = podcast_response.json()
@@ -1809,15 +1910,28 @@ class AudioPlayBack(Extension):
         except Exception as e:
             logger.error(f"Error getting book details for announcement: {e}")
             # Fallback to basic announcement
-            announcement_content = f"📢 **Now Playing**\n**{self.bookTitle}**\nJoin us in {voice_channel.mention}!"
+            announcement_content = f"📢 **Now Playing**\n**{selected_title}**\nJoin us in {voice_channel.mention}!"
 
-        self.announcement_message = await ctx.send(
-            content=announcement_content,
-            embed=embed_message,
-            ephemeral=False
-        )
+        files = []
+        try:
+            files = await cover_attachments(selected_item, embed_message)
+        except Exception:
+            embed_message.set_image(url=None)
+            logger.warning("Could not load announcement artwork", exc_info=True)
+        try:
+            if not self._session_matches(selected_session) or self.bookItemID != selected_item:
+                await ctx.followup.send(
+                    "Playback changed before the announcement was ready. Please try again.", ephemeral=True)
+                return
+            self.announcement_message = await ctx.followup.send(
+                content=announcement_content, embed=embed_message, files=files, ephemeral=False, wait=True
+            )
+        finally:
+            for file in files:
+                file.close()
+                file.fp.close()
 
-        logger.info(f"Announce command used by {ctx.author} for book: {self.bookTitle}")
+        logger.info(f"Announce command used by {ctx.user} for book: {self.bookTitle}")
 
     def create_announcement_embed(self, voice_channel, guild_name):
         """Create the announcement embed with current playback info"""
@@ -1878,7 +1992,7 @@ class AudioPlayBack(Extension):
         embed_message.add_field(name="📖 Playback Status", value=playback_info, inline=True)
 
         try:
-            listener_count = len(voice_channel.voice_members) - 1 if voice_channel else 0  # L - 1 since the bot was counted previously
+            listener_count = len(voice_channel.members) - 1 if voice_channel else 0  # L - 1 since the bot was counted previously
             channel_info = (
                 f"**Channel:** {voice_channel.mention if voice_channel else 'Unknown'}\n"
                 f"**Server:** {guild_name}\n"
@@ -1896,10 +2010,10 @@ class AudioPlayBack(Extension):
 
         # Add cover image if available
         if self.cover_image:
-            embed_message.add_image(self.cover_image)
+            embed_message.set_image(url=self.cover_image)
 
         # Add footer
-        embed_message.footer = f"Powered by Bookshelf Traveller 🕮 | {s.versionNumber}\nDisplay Last Updated: {formatted_time}"
+        embed_message.set_footer(text=f"Powered by Bookshelf Traveller 🕮 | {s.versionNumber}\nDisplay Last Updated: {formatted_time}")
 
         return embed_message
 
@@ -1907,11 +2021,9 @@ class AudioPlayBack(Extension):
     # Auto complete options below
     # -----------------------------
     @play_audio.autocomplete("book")
-    async def search_media_auto_complete(self, ctx: AutocompleteContext):
-        ctx.deferred = True
-        user_input = ctx.input_text
+    async def search_media_auto_complete(self, ctx: discord.Interaction, current: str):
+        user_input = current
         choices = []
-        logger.info(f"Autocomplete input: '{user_input}'")
 
         if user_input == "":
             try:
@@ -2038,12 +2150,12 @@ class AudioPlayBack(Extension):
                 if timed_out:
                     logger.warning("Autocomplete progress check timed out for recent sessions")
 
-                await ctx.send(choices=choices)
+                return [app_commands.Choice(name=choice["name"], value=choice["value"]) for choice in choices[:25]]
 
             except Exception as e:
                 logger.error(f"Error retrieving recent sessions: {e}")
                 choices = [{"name": "📚 Random Book (Surprise me!)", "value": "random"}]
-                await ctx.send(choices=choices)
+                return [app_commands.Choice(name=choice["name"], value=choice["value"]) for choice in choices[:25]]
 
         else:
             # Handle user input search
@@ -2127,8 +2239,11 @@ class AudioPlayBack(Extension):
                                 except Exception as e:
                                     logger.warning(f"Error processing podcast result: {e}")
 
+                        else:
+                            logger.warning("Autocomplete search for library %s returned HTTP %s",
+                                           library_iD, r.status_code)
                     except Exception as e:
-                        logger.error(f"Error searching library {library_iD}: {e}")
+                        logger.error("Autocomplete search for library %s failed: %s", library_iD, type(e).__name__)
                         continue  # Continue to next library even if this one fails
 
                 # Process all found titles into choices for autocomplete
@@ -2166,15 +2281,12 @@ class AudioPlayBack(Extension):
                 if timed_out:
                     logger.warning("Autocomplete progress check timed out for search results")
 
-                await ctx.send(choices=choices)
-                logger.debug(f"Sending {len(choices)} autocomplete choices")
-
-            except Exception as e:  # NOQA
-                await ctx.send(choices=choices)
-                logger.error(f"Error in autocomplete: {e}")
+            except Exception as e:
+                logger.error("Play autocomplete failed: %s", type(e).__name__)
+            return [app_commands.Choice(name=choice["name"], value=choice["value"]) for choice in choices[:25]]
 
     @change_chapter.autocomplete("option")
-    async def chapter_option_autocomplete(self, ctx: AutocompleteContext):
+    async def chapter_option_autocomplete(self, ctx: discord.Interaction, current: str):
         choices = [
             {"name": "next", "value": "next"},
             {"name": "previous", "value": "previous"}
@@ -2214,7 +2326,7 @@ class AudioPlayBack(Extension):
             # Add info about total chapters
             choices.append({"name": f"📖 This book has {chapter_count} chapters{current_chapter_info}", "value": "info"})
 
-        await ctx.send(choices=choices)
+        return [app_commands.Choice(name=choice["name"], value=choice["value"]) for choice in choices[:25]]
 
     # Series Functions ---------------------------
 
@@ -2410,7 +2522,7 @@ class AudioPlayBack(Extension):
                 logger.debug(f"Direct index navigation - respecting server position")
 
             # Stop current session
-            if self.session_update.running:
+            if self.session_update.is_running():
                 self.session_update.stop()
             await c.bookshelf_close_session(self.sessionID)
 
@@ -2448,10 +2560,10 @@ class AudioPlayBack(Extension):
             self.isPodcast = isPodcast
             self.bookFinished = False
 
-            # Update cover image
-            self.cover_image = await c.bookshelf_cover_image(target_book_id)
+            # Discard artwork from the previous item.
+            self.cover_image = ''
 
-            self.session_update.start()
+            self._start_session_update()
             return True
 
         except Exception as e:
@@ -2536,7 +2648,7 @@ class AudioPlayBack(Extension):
             if self.voice_state and self.play_state == 'playing':
                 self.voice_state.stop()
             # Stop current session
-            if self.session_update.running:
+            if self.session_update.is_running():
                 self.session_update.stop()
             await c.bookshelf_close_session(self.sessionID)
 
@@ -2575,10 +2687,10 @@ class AudioPlayBack(Extension):
 
             # Update episode title
 
-            # Update cover image (could be episode-specific or podcast-general)
-            self.cover_image = await c.bookshelf_cover_image(self.bookItemID)
+            # Protected artwork is supplied by the attachment owner.
+            self.cover_image = ''
 
-            self.session_update.start()
+            self._start_session_update()
             return True
 
         except Exception as e:
@@ -2586,6 +2698,46 @@ class AudioPlayBack(Extension):
             return False
 
     # Component Callbacks Functions------------------
+
+    def _bind_playback_view(self, view):
+        """Route this View's actual children to existing guarded handlers."""
+        handlers = {
+            "pause_audio_button": self.callback_pause_button,
+            "play_audio_button": self.callback_play_button,
+            "repeat_button": self.callback_repeat_button,
+            "next_chapter_button": self.callback_next_chapter_button,
+            "previous_chapter_button": self.callback_previous_chapter_button,
+            "stop_audio_button": self.callback_stop_button,
+            "next_book_button": self.callback_next_book_button,
+            "previous_book_button": self.callback_previous_book_button,
+            "toggle_series_auto_button": self.callback_toggle_series_auto_button,
+            "next_episode_button": self.callback_next_episode_button,
+            "previous_episode_button": self.callback_previous_episode_button,
+            "toggle_podcast_auto_button": self.callback_toggle_podcast_auto_button,
+            "series_select_menu": self.series_select_callback,
+            "episode_select_menu": self.episode_select_callback,
+            "volume_up_button": self.callback_volume_up_button,
+            "volume_down_button": self.callback_volume_down_button,
+            "forward_button": self.callback_forward_button,
+            "rewind_button": self.callback_rewind_button,
+            "forward_button_large": self.callback_forward_button_large,
+            "rewind_button_large": self.callback_rewind_button_large,
+        }
+        for child in view.children:
+            child.callback = handlers[child.custom_id]
+        return view
+
+    async def cog_unload(self):
+        self._playback_generation += 1
+        self._pause_generation += 1
+        pending = []
+        for loop in (self.session_update, self.auto_kill_session):
+            task = loop.get_task()
+            loop.cancel()
+            if task is not None and task is not asyncio.current_task():
+                pending.append(task)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
     def get_current_playback_buttons(self):
         """Get the current playback buttons based on current state"""
@@ -2610,7 +2762,7 @@ class AudioPlayBack(Extension):
             logger.debug(f"Generated {len(episode_options) if episode_options else 0} episode options")
 
             # Podcasts get episode navigation
-            return get_playback_rows(
+            return self._bind_playback_view(get_playback_view(
                 play_state=self.play_state,
                 repeat_enabled=self.repeat_enabled,
                 is_podcast=True,
@@ -2620,7 +2772,7 @@ class AudioPlayBack(Extension):
                 is_last_episode=self.isLastEpisode,
                 podcast_autoplay=self.podcastAutoplay,
                 episode_options=episode_options
-            )
+            ))
         else:
             # Books get series navigation
             is_series = bool(self.currentSeries and len(self.seriesList) > 1)
@@ -2630,7 +2782,7 @@ class AudioPlayBack(Extension):
                 series_options = self._create_series_options()
                 logger.debug(f"Generated {len(series_options) if series_options else 0} series options")
 
-            return get_playback_rows(
+            return self._bind_playback_view(get_playback_view(
                 play_state=self.play_state,
                 repeat_enabled=self.repeat_enabled,
                 is_podcast=False,
@@ -2640,7 +2792,7 @@ class AudioPlayBack(Extension):
                 is_last_book=self.isLastBookInSeries,
                 series_autoplay=self.seriesAutoplay,
                 series_options=series_options
-            )
+            ))
 
     async def update_callback_embed(self, ctx, update_buttons=True, stop_auto_kill=False):
         """
@@ -2668,49 +2820,55 @@ class AudioPlayBack(Extension):
             display_chapter = self.currentChapterTitle
 
         # Generate embed
-        embed_message = self.modified_message(color=ctx.author.accent_color, chapter=display_chapter)
+        embed_message = self.modified_message(color=ctx.user.accent_color, chapter=display_chapter)
 
         # Stop auto kill session task if requested
-        if stop_auto_kill and self.auto_kill_session.running:
+        if stop_auto_kill and self.auto_kill_session.is_running():
             logger.info("Stopping auto kill session backend task.")
             self.auto_kill_session.stop()
 
-        # Update UI
+        message = ctx.message
+        attachments = await cover_attachments(
+            self.bookItemID, embed_message, message.attachments if message else (),
+            fetch_missing=False)
         if update_buttons:
-            await ctx.edit_origin(embed=embed_message, components=self.get_current_playback_buttons())
+            await (ctx.edit_original_response if ctx.response.is_done() else ctx.response.edit_message)(
+                embed=embed_message, attachments=attachments, view=self.get_current_playback_buttons())
         else:
-            await ctx.edit_origin(embed=embed_message)
+            await (ctx.edit_original_response if ctx.response.is_done() else ctx.response.edit_message)(
+                embed=embed_message, attachments=attachments)
 
-    async def shared_seek_callback(self, ctx: ComponentContext, seek_amount: float, is_forward: bool):
+    async def shared_seek_callback(self, ctx: discord.Interaction, seek_amount: float, is_forward: bool):
         """
         Shared logic for all seek component callbacks.
     
         Parameters:
-        - ctx: ComponentContext from the button callback
+        - ctx: discord.Interaction from the button callback
         - seek_amount: Number of seconds to seek (positive value)
         - is_forward: True for forward seeking, False for rewinding
         """
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         if not getattr(self, "voice_state", None):
-            await ctx.send(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
             return
 
-        await ctx.defer(edit_origin=True)
+        if not ctx.response.is_done():
+            await ctx.response.defer(thinking=False)
         self.voice_state.stop()
 
         # Use the unified method for seeking
         result = await self.shared_seek(seek_amount, is_forward=is_forward)
 
         if result is None:  # Book completed
-            await ctx.edit_origin(content="📚 Book completed!")
+            await (ctx.edit_original_response if ctx.response.is_done() else ctx.response.edit_message)(content="📚 Book completed!")
             return
 
         # Update UI
         await self.update_callback_embed(ctx, update_buttons=True, stop_auto_kill=True)
-        await self.voice_state.play(self.audioObj)
+        self.voice_adapter.play(self.active_guild_id, self.audioObj)
 
     def _create_media_options(self, media_type="series"):
         """
@@ -2720,7 +2878,7 @@ class AudioPlayBack(Extension):
             media_type: "series" or "episode"
     
         Returns:
-            list: StringSelectOption objects for the dropdown
+            list: SelectOption objects for the dropdown
         """
         options = []
 
@@ -2843,7 +3001,7 @@ class AudioPlayBack(Extension):
             if len(label) > 100:
                 label = label[:97] + "..."
 
-            options.append(StringSelectOption(
+            options.append(SelectOption(
                 label=label,
                 value=str(index),
                 description=description,
@@ -2901,29 +3059,29 @@ class AudioPlayBack(Extension):
         Common function to handle selection from both series and episode menus
     
         Args:
-            ctx: ComponentContext
+            ctx: discord.Interaction
             media_type: "series" or "episode"
         """
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         try:
-            selected_value = ctx.values[0]
+            selected_value = ctx.data["values"][0]
             target_index = int(selected_value)
 
             # Validate selection based on media type
             if media_type == "series":
                 if not self.currentSeries or not self.seriesList:
-                    await ctx.send("No series information available.", ephemeral=True)
+                    await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("No series information available.", ephemeral=True)
                     return
 
                 if target_index == self.seriesIndex:
-                    await ctx.send("This book is already playing!", ephemeral=True)
+                    await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("This book is already playing!", ephemeral=True)
                     return
 
                 if target_index < 0 or target_index >= len(self.seriesList):
-                    await ctx.send("Invalid book selection.", ephemeral=True)
+                    await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Invalid book selection.", ephemeral=True)
                     return
 
                 # Get target info
@@ -2934,15 +3092,15 @@ class AudioPlayBack(Extension):
 
             else:  # episode
                 if not self.isPodcast or not self.podcastEpisodes:
-                    await ctx.send("No podcast episode information available.", ephemeral=True)
+                    await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("No podcast episode information available.", ephemeral=True)
                     return
 
                 if target_index == self.currentEpisodeIndex:
-                    await ctx.send("This episode is already playing!", ephemeral=True)
+                    await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("This episode is already playing!", ephemeral=True)
                     return
 
                 if target_index < 0 or target_index >= len(self.podcastEpisodes):
-                    await ctx.send("Invalid episode selection.", ephemeral=True)
+                    await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Invalid episode selection.", ephemeral=True)
                     return
 
                 # Get target info
@@ -2981,25 +3139,24 @@ class AudioPlayBack(Extension):
 
                 # Start new playback
                 if getattr(self, "voice_state", None):
-                    await self.voice_state.play(self.audioObj)
+                    self.voice_adapter.play(self.active_guild_id, self.audioObj)
 
                 logger.info(f"Successfully switched to {display_name}")
 
             else:
                 media_name = "book" if media_type == "series" else "episode"
-                await ctx.send(f"Failed to switch to selected {media_name}.", ephemeral=True)
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(f"Failed to switch to selected {media_name}.", ephemeral=True)
 
         except Exception as e:
             logger.error(f"Error selecting {media_type}: {e}")
             media_name = "book" if media_type == "series" else "episode"
-            await ctx.send(f"Error switching {media_name}s. Please try again.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(f"Error switching {media_name}s. Please try again.", ephemeral=True)
 
     # Component Callbacks ---------------------------
 
-    @component_callback('pause_audio_button')
-    async def callback_pause_button(self, ctx: ComponentContext):
+    async def callback_pause_button(self, ctx: discord.Interaction):
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         if getattr(self, "voice_state", None):
@@ -3013,51 +3170,49 @@ class AudioPlayBack(Extension):
 
             await self.update_callback_embed(ctx, update_buttons=True)
 
-    @component_callback('play_audio_button')
-    async def callback_play_button(self, ctx: ComponentContext):
+    async def callback_play_button(self, ctx: discord.Interaction):
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         if getattr(self, "voice_state", None):
             logger.info('Resuming Playback!')
             self.play_state = 'playing'
             self.voice_state.resume()
-            self.session_update.start()
+            self._start_session_update()
 
             # Stop auto kill session task
-            if self.auto_kill_session.running:
+            if self.auto_kill_session.is_running():
                 logger.info("Stopping auto kill session backend task.")
                 self.auto_kill_session.stop()
 
             await self.update_callback_embed(ctx, update_buttons=True)
 
-    @component_callback('repeat_button')
-    async def callback_repeat_button(self, ctx: ComponentContext):
+    async def callback_repeat_button(self, ctx: discord.Interaction):
         """Toggle repeat mode on/off"""
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         self.repeat_enabled = not self.repeat_enabled
         await self.update_callback_embed(ctx, update_buttons=True)
 
-    @component_callback('next_chapter_button')
-    async def callback_next_chapter_button(self, ctx: ComponentContext):
+    async def callback_next_chapter_button(self, ctx: discord.Interaction):
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         if getattr(self, "voice_state", None):
             # Check if chapter data exists before attempting navigation
             if not self.currentChapter or not self.chapterArray:
                 logger.warning("No chapter data available for this book. Cannot navigate chapters.")
-                await ctx.send(
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(
                     content="This book doesn't have chapter information. Chapter navigation is not available.",
                     ephemeral=True)
                 return  # Return early without stopping playback
 
-            await ctx.defer(edit_origin=True)
+            if not ctx.response.is_done():
+                await ctx.response.defer(thinking=False)
 
             # Stop current playback
             self.voice_state.stop()
@@ -3075,36 +3230,36 @@ class AudioPlayBack(Extension):
             if self.found_next_chapter:
                 # Normal successful navigation or restart
                 await self.update_callback_embed(ctx, update_buttons=True, stop_auto_kill=True)
-                await self.voice_state.play(self.audioObj)
+                self.voice_adapter.play(self.active_guild_id, self.audioObj)
             elif session_was_cleaned_up and is_last_chapter:
-                await ctx.edit_origin(content="📚 Book completed!")
+                await (ctx.edit_original_response if ctx.response.is_done() else ctx.response.edit_message)(content="📚 Book completed!")
             else:
-                await ctx.send(content="Failed to navigate to next chapter.", ephemeral=True)
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Failed to navigate to next chapter.", ephemeral=True)
                 # Restart playback since we stopped it
                 if self.voice_state and self.voice_state.channel:
-                    await self.voice_state.play(self.audioObj)
+                    self.voice_adapter.play(self.active_guild_id, self.audioObj)
 
             # Reset variable
             self.found_next_chapter = False
             self.newChapterTitle = ''
         else:
-            await ctx.send(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
 
-    @component_callback('previous_chapter_button')
-    async def callback_previous_chapter_button(self, ctx: ComponentContext):
+    async def callback_previous_chapter_button(self, ctx: discord.Interaction):
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         if getattr(self, "voice_state", None):
             # Check if chapter data exists before attempting navigation
             if not self.currentChapter or not self.chapterArray:
-                await ctx.send(
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(
                     content="This book doesn't have chapter information. Chapter navigation is not available.",
                     ephemeral=True)
                 return  # Return early without stopping playback
 
-            await ctx.defer(edit_origin=True)
+            if not ctx.response.is_done():
+                await ctx.response.defer(thinking=False)
 
             self.voice_state.stop()
 
@@ -3115,44 +3270,43 @@ class AudioPlayBack(Extension):
             if self.found_next_chapter:
                 await self.update_callback_embed(ctx, update_buttons=True, stop_auto_kill=True)
                 self.voice_state.stop()
-                await self.voice_state.play(self.audioObj)
+                self.voice_adapter.play(self.active_guild_id, self.audioObj)
             else:
-                await ctx.send(content="Failed to navigate to previous chapter.", ephemeral=True)
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Failed to navigate to previous chapter.", ephemeral=True)
                 if self.voice_state and self.voice_state.channel:
-                    await self.voice_state.play(self.audioObj)
+                    self.voice_adapter.play(self.active_guild_id, self.audioObj)
 
             # Reset Variable
             self.found_next_chapter = False
             self.newChapterTitle = ''
         else:
-            await ctx.send(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
 
-    @component_callback('stop_audio_button')
-    async def callback_stop_button(self, ctx: ComponentContext):
+    async def callback_stop_button(self, ctx: discord.Interaction):
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         if getattr(self, "voice_state", None):
-            await ctx.edit_origin()
-            await ctx.delete()
+            await (ctx.edit_original_response if ctx.response.is_done() else ctx.response.edit_message)(view=None)
+            await ctx.delete_original_response()
             await self.cleanup_session("manual stop button")
 
-    @component_callback('next_book_button')
-    async def callback_next_book_button(self, ctx: ComponentContext):
+    async def callback_next_book_button(self, ctx: discord.Interaction):
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         if not getattr(self, "voice_state", None):
-            await ctx.send(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
             return
 
         if not self.currentSeries:
-            await ctx.send(content="Current book is not part of a series.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Current book is not part of a series.", ephemeral=True)
             return
 
-        await ctx.defer(edit_origin=True)
+        if not ctx.response.is_done():
+            await ctx.response.defer(thinking=False)
 
         # Stop current playback
         if self.play_state == 'playing':
@@ -3167,25 +3321,25 @@ class AudioPlayBack(Extension):
 
         if success:
             await self.update_callback_embed(ctx, update_buttons=True, stop_auto_kill=True)
-            await self.voice_state.play(self.audioObj)
+            self.voice_adapter.play(self.active_guild_id, self.audioObj)
         else:
-            await ctx.send(content="Failed to move to next book in series.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Failed to move to next book in series.", ephemeral=True)
 
-    @component_callback('previous_book_button')
-    async def callback_previous_book_button(self, ctx: ComponentContext):
+    async def callback_previous_book_button(self, ctx: discord.Interaction):
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         if not getattr(self, "voice_state", None):
-            await ctx.send(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
             return
 
         if not self.currentSeries:
-            await ctx.send(content="Current book is not part of a series.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Current book is not part of a series.", ephemeral=True)
             return
 
-        await ctx.defer(edit_origin=True)
+        if not ctx.response.is_done():
+            await ctx.response.defer(thinking=False)
 
         # Stop current playback
         if self.play_state == 'playing':
@@ -3197,34 +3351,36 @@ class AudioPlayBack(Extension):
         if success:
             # Update UI
             await self.update_callback_embed(ctx, update_buttons=True, stop_auto_kill=True)
-            await self.voice_state.play(self.audioObj)
+            self.voice_adapter.play(self.active_guild_id, self.audioObj)
         else:
-            await ctx.send(content="Failed to move to previous book in series.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Failed to move to previous book in series.", ephemeral=True)
 
-    @component_callback('toggle_series_auto_button')
-    async def callback_toggle_series_auto_button(self, ctx: ComponentContext):
+    async def callback_toggle_series_auto_button(self, ctx: discord.Interaction):
         """Toggle series auto-progression mode"""
+        if not await can_control_session(ctx, self):
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
+            return
         status = "enabled" if self.seriesAutoplay else "disabled"
 
         # Update UI
         self.seriesAutoplay = not self.seriesAutoplay
         await self.update_callback_embed(ctx, update_buttons=True)
 
-    @component_callback('next_episode_button')
-    async def callback_next_episode_button(self, ctx: ComponentContext):
+    async def callback_next_episode_button(self, ctx: discord.Interaction):
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         if not getattr(self, "voice_state", None):
-            await ctx.send(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
             return
 
         if not self.isPodcast:
-            await ctx.send(content="Current item is not a podcast.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Current item is not a podcast.", ephemeral=True)
             return
 
-        await ctx.defer(edit_origin=True)
+        if not ctx.response.is_done():
+            await ctx.response.defer(thinking=False)
 
         # Move to next episode
         success = await self.move_to_podcast_episode(relative_move=1)
@@ -3232,63 +3388,59 @@ class AudioPlayBack(Extension):
         if success:
             # Update UI
             await self.update_callback_embed(ctx, update_buttons=True, stop_auto_kill=True)
-            await self.voice_state.play(self.audioObj)
+            self.voice_adapter.play(self.active_guild_id, self.audioObj)
         else:
-            await ctx.send(content="Failed to move to next episode.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Failed to move to next episode.", ephemeral=True)
 
-    @component_callback('previous_episode_button')
-    async def callback_previous_episode_button(self, ctx: ComponentContext):
+    async def callback_previous_episode_button(self, ctx: discord.Interaction):
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         if not getattr(self, "voice_state", None):
-            await ctx.send(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Bot or author isn't connected to channel, aborting.", ephemeral=True)
             return
 
         if not self.isPodcast:
-            await ctx.send(content="Current item is not a podcast.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Current item is not a podcast.", ephemeral=True)
             return
 
-        await ctx.defer(edit_origin=True)
+        if not ctx.response.is_done():
+            await ctx.response.defer(thinking=False)
 
         # Move to previous episode
         success = await self.move_to_podcast_episode(relative_move=-1)
 
         if success:
             await self.update_callback_embed(ctx, update_buttons=True, stop_auto_kill=True)
-            await self.voice_state.play(self.audioObj)
+            self.voice_adapter.play(self.active_guild_id, self.audioObj)
         else:
-            await ctx.send(content="Failed to move to previous episode.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(content="Failed to move to previous episode.", ephemeral=True)
 
-    @component_callback('toggle_podcast_auto_button')
-    async def callback_toggle_podcast_auto_button(self, ctx: ComponentContext):
+    async def callback_toggle_podcast_auto_button(self, ctx: discord.Interaction):
         """Toggle episode auto-progression mode for podcasts"""
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
         # Update UI
         self.podcastAutoplay = not self.podcastAutoplay
         await self.update_callback_embed(ctx, update_buttons=True)
 
-    @component_callback('series_select_menu')
-    async def series_select_callback(self, ctx: ComponentContext):
+    async def series_select_callback(self, ctx: discord.Interaction):
         """Handle book selection from the series dropdown"""
         await self.handle_media_selection(ctx, media_type="series")
 
-    @component_callback('episode_select_menu')
-    async def episode_select_callback(self, ctx: ComponentContext):
+    async def episode_select_callback(self, ctx: discord.Interaction):
         """Handle episode selection from the episode dropdown"""
         await self.handle_media_selection(ctx, media_type="episode")
 
-    @component_callback('volume_up_button')
-    async def callback_volume_up_button(self, ctx: ComponentContext):
+    async def callback_volume_up_button(self, ctx: discord.Interaction):
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
-        if self.voice_state and ctx.author.voice:
+        if self.voice_state and ctx.user.voice:
             adjustment = 0.1
             # Update Audio OBJ
             audio = self.audioObj
@@ -3300,13 +3452,12 @@ class AudioPlayBack(Extension):
             await self.update_callback_embed(ctx, update_buttons=False)
             logger.info(f"Set Volume {round(self.volume * 100)}")  # NOQA
 
-    @component_callback('volume_down_button')
-    async def callback_volume_down_button(self, ctx: ComponentContext):
+    async def callback_volume_down_button(self, ctx: discord.Interaction):
         if not await can_control_session(ctx, self):
-            await ctx.send("You don't have permission to control this session.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("You don't have permission to control this session.", ephemeral=True)
             return
 
-        if self.voice_state and ctx.author.voice:
+        if self.voice_state and ctx.user.voice:
             adjustment = 0.1
 
             audio = self.audioObj
@@ -3318,23 +3469,19 @@ class AudioPlayBack(Extension):
             await self.update_callback_embed(ctx, update_buttons=False)
             logger.info(f"Set Volume {round(self.volume * 100)}")  # NOQA
 
-    @component_callback('forward_button')
-    async def callback_forward_button(self, ctx: ComponentContext):
+    async def callback_forward_button(self, ctx: discord.Interaction):
         """30-second forward seek"""
         await self.shared_seek_callback(ctx, 30.0, is_forward=True)
 
-    @component_callback('rewind_button')
-    async def callback_rewind_button(self, ctx: ComponentContext):
+    async def callback_rewind_button(self, ctx: discord.Interaction):
         """30-second rewind seek"""
         await self.shared_seek_callback(ctx, 30.0, is_forward=False)
 
-    @component_callback('forward_button_large')
-    async def callback_forward_button_large(self, ctx: ComponentContext):
+    async def callback_forward_button_large(self, ctx: discord.Interaction):
         """5-minute forward seek"""
         await self.shared_seek_callback(ctx, 300.0, is_forward=True)
 
-    @component_callback('rewind_button_large')
-    async def callback_rewind_button_large(self, ctx: ComponentContext):
+    async def callback_rewind_button_large(self, ctx: discord.Interaction):
         """5-minute rewind seek"""
         await self.shared_seek_callback(ctx, 300.0, is_forward=False)
 
@@ -3391,7 +3538,7 @@ class AudioPlayBack(Extension):
                                 logger.error(f"Error syncing restart position: {e}")
 
                             # Restart the session update task
-                            self.session_update.start()
+                            self._start_session_update()
                             return self.audioObj
                         else:
                             logger.error("Restart failed during seek")
@@ -3402,7 +3549,7 @@ class AudioPlayBack(Extension):
                         # Handle podcast episode progression
                         logger.info("Seeked past episode end - moving to next episode")
 
-                        if self.session_update.running:
+                        if self.session_update.is_running():
                             self.session_update.stop()
 
                         # Mark current episode as finished
@@ -3416,7 +3563,7 @@ class AudioPlayBack(Extension):
                         # Move to next episode
                         success = await self.move_to_podcast_episode(relative_move=1)
                         if success:
-                            self.session_update.start()
+                            self._start_session_update()
                             return self.audioObj
                         else:
                             logger.error("Failed to move to next episode")
@@ -3426,12 +3573,12 @@ class AudioPlayBack(Extension):
                     elif self.seriesAutoplay and self.currentSeries and not self.isLastBookInSeries:
                         logger.info("Seeked past book end (with chapters) - moving to next book in series")
 
-                        if self.session_update.running:
+                        if self.session_update.is_running():
                             self.session_update.stop()
 
                         success = await self.move_to_series_book("next")
                         if success:
-                            self.session_update.start()
+                            self._start_session_update()
                             return self.audioObj
                         else:
                             logger.error("Failed to move to next book in series during seek")
@@ -3504,7 +3651,7 @@ class AudioPlayBack(Extension):
                                     logger.error(f"Error syncing restart position: {e}")
 
                                 # Restart the session update task
-                                self.session_update.start()
+                                self._start_session_update()
                                 return self.audioObj
                             else:
                                 logger.error("Restart failed during seek")
@@ -3515,12 +3662,12 @@ class AudioPlayBack(Extension):
                         elif self.seriesAutoplay and self.currentSeries and not self.isLastBookInSeries:
                             logger.info("Seeked past book end (with chapters) - moving to next book in series")
 
-                            if self.session_update.running:
+                            if self.session_update.is_running():
                                 self.session_update.stop()
 
                             success = await self.move_to_series_book("next")
                             if success:
-                                self.session_update.start()
+                                self._start_session_update()
                                 return self.audioObj
                             else:
                                 logger.error("Failed to move to next book in series during seek")
@@ -3585,9 +3732,13 @@ class AudioPlayBack(Extension):
         self.audioObj = audio
         self.nextTime = None
 
-        self.session_update.start()
+        self._start_session_update()
         return audio
 
     # ----------------------------
     # Other non discord related functions
     # ----------------------------
+
+
+async def setup(bot):
+    await bot.add_cog(AudioPlayBack(bot))
