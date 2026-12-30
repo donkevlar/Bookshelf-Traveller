@@ -177,6 +177,10 @@ class TestAudioFFmpeg(unittest.TestCase):
             if errors:
                 raise errors[0]
             returncode = process.wait(timeout=3)
+            if url.startswith("https://"):
+                inputs = process.args[:process.args.index("-i")]
+                self.assertIn("-tls_verify", inputs)
+                self.assertEqual(inputs[inputs.index("-tls_verify") + 1], "1")
             if expect_success:
                 self.assertEqual(returncode, 0, 'Decoder exited unsuccessfully')
             else:

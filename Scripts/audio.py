@@ -171,9 +171,11 @@ class AudioPlayBack(commands.Cog):
         if isinstance(track_url, str) and track_url.startswith(('http://', 'https://')):
             before_parts.append("-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5")
             if track_url.startswith('https://'):
+                # FFmpeg builds differ in whether they verify certificates by default.
+                before_parts.append("-tls_verify 1")
                 ca_file = c._validated_bookshelf_ca_file()
                 if ca_file:
-                    before_parts.append(f"-tls_verify 1 -ca_file {shlex.quote(ca_file)}")
+                    before_parts.append(f"-ca_file {shlex.quote(ca_file)}")
         before_parts.append("-re")
         if local_offset > 0:
             before_parts.append(f"-ss {local_offset}")
