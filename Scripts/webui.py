@@ -9,7 +9,7 @@ import base64
 import logging
 from datetime import datetime
 from typing import Optional, Dict, Any, List, Tuple
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from abc import ABC, abstractmethod
 
 from fastapi import FastAPI, HTTPException
@@ -18,8 +18,7 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv, set_key
 import aiosqlite
 
-from interactions import File, Embed, FlatUIColors
-from interactions.api.http.http_client import HTTPClient
+import discord
 
 import bookshelfAPI as c
 import settings as s
@@ -2629,39 +2628,35 @@ async def get_discord_recipients():
             logger.warning(f"Failed to fetch task channels from {tasks_db_path}: {e}")
 
     if token:
-        client = HTTPClient()
+        client = discord.Client(intents=discord.Intents.none())
         try:
-            await client.login(token)
-            app_info = await client.get_current_bot_information()
-            bot_configured = True
-            if "owner" in app_info and app_info["owner"]:
-                owner_info = {
-                    "id": str(app_info["owner"].get("id")),
-                    "username": app_info["owner"].get("username", "Owner"),
-                    "display_name": app_info["owner"].get("global_name") or app_info["owner"].get("username", "Owner")
-                }
-            elif "team" in app_info and app_info["team"]:
-                owner_id = app_info["team"].get("owner_user_id")
-                owner_info = {
-                    "id": str(owner_id),
-                    "username": "Team Owner",
-                    "display_name": "Team Owner"
-                }
+            async with client:
+                await client.login(token)
+                app_info = client.application or await client.application_info()
+                bot_configured = True
+                if app_info.owner:
+                    owner_info = {
+                        "id": str(app_info.owner.id),
+                        "username": app_info.owner.name,
+                        "display_name": app_info.owner.display_name
+                    }
+                elif app_info.team:
+                    owner_id = app_info.team.owner_id
+                    owner_info = {
+                        "id": str(owner_id),
+                        "username": "Team Owner",
+                        "display_name": "Team Owner"
+                    }
 
-            for ch in channels:
-                try:
-                    ch_data = await client.get_channel(int(ch["channel_id"]))
-                    if isinstance(ch_data, dict) and ch_data.get("name"):
-                        ch["channel_name"] = str(ch_data["name"])
-                except Exception as e:
-                    logger.debug(f"Could not fetch channel details for {ch['channel_id']}: {e}")
+                for ch in channels:
+                    try:
+                        ch_data = await client.fetch_channel(int(ch["channel_id"]))
+                        if getattr(ch_data, "name", None):
+                            ch["channel_name"] = str(ch_data.name)
+                    except Exception as e:
+                        logger.debug(f"Could not fetch channel details for {ch['channel_id']}: {e}")
         except Exception as e:
-            logger.warning(f"Could not fetch bot owner via HTTPClient: {e}")
-        finally:
-            try:
-                await client.close()
-            except Exception:
-                pass
+            logger.warning(f"Could not fetch bot owner via Discord: {e}")
 
     return {
         "bot_configured": bot_configured,
@@ -2674,7 +2669,7 @@ async def get_discord_recipients():
 @app.post("/api/send-recap")
 async def send_recap(req: SendRecapRequest):
     """
-    Send the dynamic listening recap image wrapped in an interactions.Embed to the bot owner, enrolled user, or Discord channel.
+    Send the dynamic listening recap image wrapped in a discord.Embed to the bot owner, enrolled user, or Discord channel.
     """
     token = os.getenv("DISCORD_TOKEN")
     if not token:
@@ -2689,90 +2684,79 @@ async def send_recap(req: SendRecapRequest):
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid base64 image data: {e}")
 
-    client = HTTPClient()
+    client = discord.Client(intents=discord.Intents.none())
+    target_discord_id = None
     try:
-        await client.login(token)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to authenticate bot token: {e}")
-
-    try:
-        target_discord_id = None
-        channel_id = None
-        if req.target_type == "owner":
+        async with client:
             try:
-                app_info = await client.get_current_bot_information()
-                if "owner" in app_info and app_info["owner"]:
-                    target_discord_id = str(app_info["owner"]["id"])
-                elif "team" in app_info and app_info["team"]:
-                    target_discord_id = str(app_info["team"].get("owner_user_id"))
+                await client.login(token)
             except Exception as e:
-                raise HTTPException(status_code=500, detail=f"Failed to fetch bot owner: {e}")
+                raise HTTPException(status_code=500, detail=f"Failed to authenticate bot token: {e}")
+            if req.target_type == "owner":
+                try:
+                    app_info = client.application or await client.application_info()
+                    if app_info.owner:
+                        target_discord_id = str(app_info.owner.id)
+                    elif app_info.team:
+                        target_discord_id = str(app_info.team.owner_id)
+                except Exception as e:
+                    raise HTTPException(status_code=500, detail=f"Failed to fetch bot owner: {e}")
 
-            if not target_discord_id:
-                raise HTTPException(status_code=400, detail="Bot owner ID could not be determined.")
-            dm_channel = await client.create_dm(recipient_id=target_discord_id)
-            channel_id = dm_channel["id"]
-        elif req.target_type == "channel":
-            target_discord_id = req.target_id
-            if not target_discord_id:
-                raise HTTPException(status_code=400, detail="Target Discord Channel ID could not be determined.")
-            channel_id = target_discord_id
-        else:
-            target_discord_id = req.target_id
-            if not target_discord_id:
-                raise HTTPException(status_code=400, detail="Target Discord User ID could not be determined.")
-            dm_channel = await client.create_dm(recipient_id=target_discord_id)
-            channel_id = dm_channel["id"]
+                if not target_discord_id:
+                    raise HTTPException(status_code=400, detail="Bot owner ID could not be determined.")
+                recipient = await client.fetch_user(int(target_discord_id))
+            elif req.target_type == "channel":
+                target_discord_id = req.target_id
+                if not target_discord_id:
+                    raise HTTPException(status_code=400, detail="Target Discord Channel ID could not be determined.")
+                recipient = await client.fetch_channel(int(target_discord_id))
+            else:
+                target_discord_id = req.target_id
+                if not target_discord_id:
+                    raise HTTPException(status_code=400, detail="Target Discord User ID could not be determined.")
+                recipient = await client.fetch_user(int(target_discord_id))
 
-        # Build Rich Embed styled with interactions.Embed
-        timeframe_str = f"({req.start_date or 'Start'} to {req.end_date or 'Now'})"
-        embed = Embed(
-            title="📊 Dynamic Listening Recap",
-            description=f"Audiobookshelf Listening Summary {timeframe_str}",
-            color=FlatUIColors.TURQUOISE
-        )
+            # Build Rich Embed styled with discord.Embed
+            timeframe_str = f"({req.start_date or 'Start'} to {req.end_date or 'Now'})"
+            embed = discord.Embed(
+                title="📊 Dynamic Listening Recap",
+                description=f"Audiobookshelf Listening Summary {timeframe_str}",
+                color=discord.Colour.teal()
+            )
 
-        if req.stats_summary:
-            if req.stats_summary.get("total_time"):
-                embed.add_field(name="Total Listening Time", value=str(req.stats_summary["total_time"]), inline=True)
-            if req.stats_summary.get("streak"):
-                embed.add_field(name="Streak", value=f"🔥 {req.stats_summary['streak']}", inline=True)
-            if req.stats_summary.get("top_day"):
-                embed.add_field(name="Peak Day", value=str(req.stats_summary["top_day"]), inline=True)
-            if req.stats_summary.get("top_book"):
-                embed.add_field(name="Top Audiobook", value=str(req.stats_summary["top_book"]), inline=False)
-            if req.stats_summary.get("top_author"):
-                embed.add_field(name="Top Author", value=str(req.stats_summary["top_author"]), inline=False)
+            if req.stats_summary:
+                if req.stats_summary.get("total_time"):
+                    embed.add_field(name="Total Listening Time", value=str(req.stats_summary["total_time"]), inline=True)
+                if req.stats_summary.get("streak"):
+                    embed.add_field(name="Streak", value=f"🔥 {req.stats_summary['streak']}", inline=True)
+                if req.stats_summary.get("top_day"):
+                    embed.add_field(name="Peak Day", value=str(req.stats_summary["top_day"]), inline=True)
+                if req.stats_summary.get("top_book"):
+                    embed.add_field(name="Top Audiobook", value=str(req.stats_summary["top_book"]), inline=False)
+                if req.stats_summary.get("top_author"):
+                    embed.add_field(name="Top Author", value=str(req.stats_summary["top_author"]), inline=False)
 
-        embed.set_image(url="attachment://listening-recap.png")
-        footer_text = getattr(s, "bookshelf_traveller_footer", "Powered by Bookshelf Traveller 🕮")
-        embed.footer = f"{footer_text} | Dynamic Recap"
+            embed.set_image(url="attachment://listening-recap.png")
+            footer_text = getattr(s, "bookshelf_traveller_footer", "Powered by Bookshelf Traveller 🕮")
+            embed.set_footer(text=f"{footer_text} | Dynamic Recap")
 
-        file_obj = File(file=io.BytesIO(img_bytes), file_name="listening-recap.png")
-        content_msg = req.message or "Here is your Audiobookshelf listening recap! 🎧"
+            content_msg = req.message or "Here is your Audiobookshelf listening recap! 🎧"
 
-        payload = {
-            "content": content_msg,
-            "embeds": [embed.to_dict()]
-        }
-        sent_msg = await client.create_message(payload=payload, channel_id=channel_id, files=[file_obj])
+            with io.BytesIO(img_bytes) as image_stream:
+                with closing(discord.File(image_stream, filename="listening-recap.png")) as file_obj:
+                    sent_msg = await recipient.send(content=content_msg, embed=embed, file=file_obj)
 
-        return {
-            "success": True,
-            "recipient_id": target_discord_id,
-            "message_id": sent_msg.get("id") if isinstance(sent_msg, dict) else None,
-            "message": "Recap successfully sent via Discord!"
-        }
+            return {
+                "success": True,
+                "recipient_id": target_discord_id,
+                "message_id": str(sent_msg.id),
+                "message": "Recap successfully sent via Discord!"
+            }
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Failed to send message to {target_discord_id}: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to send Discord message: {e}")
-    finally:
-        try:
-            await client.close()
-        except Exception:
-            pass
 
 
 def run_webui(host: str = "0.0.0.0", port: int = 8080):
