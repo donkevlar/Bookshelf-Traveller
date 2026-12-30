@@ -78,9 +78,12 @@ def main_launcher():
     logger.info("   BOOKSHELF TRAVELLER LAUNCHER")
     logger.info("=" * 60)
     
+    # A fork callback can swallow exceptions raised during Process.start().
+    shutdown_requested = False
+
     def shutdown_handler(signum, frame):
-        logger.info("Received shutdown signal, stopping services...")
-        raise SystemExit(0)
+        nonlocal shutdown_requested
+        shutdown_requested = True
 
     previous_handlers = {
         sig: signal.signal(sig, shutdown_handler)
@@ -91,13 +94,17 @@ def main_launcher():
             (webui_enabled, run_webui, "WebUI"),
             (bot_enabled, run_bot, "Bot"),
         ):
+            if shutdown_requested:
+                break
             logger.info("%s: %s", name, "ENABLED" if enabled else "DISABLED")
             if enabled:
                 process = Process(target=run_service, args=(target,), name=name)
                 processes.append(process)
                 process.start()
-        if processes:
-            ready = wait([process.sentinel for process in processes])
+        while processes and not shutdown_requested:
+            ready = wait([process.sentinel for process in processes], timeout=0.25)
+            if shutdown_requested:
+                break
             for process in processes:
                 if process.sentinel in ready:
                     process.join()
@@ -105,11 +112,13 @@ def main_launcher():
                                  process.name, process.exitcode)
                     raise SystemExit(process.exitcode if process.exitcode > 0 else 1)
     except KeyboardInterrupt:
-        shutdown_handler(None, None)
+        shutdown_requested = True
     finally:
         for sig in previous_handlers:
             signal.signal(sig, signal.SIG_IGN)
         try:
+            if shutdown_requested:
+                logger.info("Received shutdown signal, stopping services...")
             stop_services(processes)
         finally:
             for sig, handler in previous_handlers.items():
