@@ -161,7 +161,7 @@ pip install -r requirements.txt
 ```
 *Linux Debian/Ubuntu*
 
-For all OS options visit [Interactions.py](https://interactions-py.github.io/interactions.py/Guides/23%20Voice/#__tabbed_1_2)
+The bot uses discord.py for commands, controls and voice. Install the dependencies together to include voice support.
 ```
 pip install -r requirements.txt
 ```

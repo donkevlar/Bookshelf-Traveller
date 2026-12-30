@@ -10,26 +10,17 @@ logger = logging.getLogger("bot")
 
 
 async def ownership_check(ctx):
-    """
-    Basic ownership check - respects OWNER_ONLY setting.
-    Used for info/utility commands.
-    """
-    ownership = settings.OWNER_ONLY
-    if ownership:
-        # Check to see if user is the owner while ownership var is true
-        if ctx.bot.owner.id == ctx.user.id or ctx.user in ctx.bot.owners:
-            logger.info(f"{ctx.user.username}, you are the owner and ownership is enabled!")
-            return True
-        else:
-            logger.warning(f"{ctx.user.username}, is not the owner and ownership is enabled!")
-            return False
-    else:
+    """Respect OWNER_ONLY using the client's native owner identity."""
+    if not settings.OWNER_ONLY:
         return True
+    permitted = await is_bot_owner(ctx)
+    logger.info("Owner-only access for %s: %s", ctx.user.name, permitted)
+    return permitted
 
 
 async def is_bot_owner(ctx):
-    """Root access - for admin commands only"""
-    return ctx.bot.owner.id == ctx.user.id or ctx.user in ctx.bot.owners
+    """Root access, using discord.py's configured/application owner handling."""
+    return await ctx.client.is_owner(ctx.user)
 
 
 async def is_playback_manager(ctx):
@@ -42,7 +33,7 @@ async def is_playback_manager(ctx):
     if settings.PLAYBACK_ROLE:
         try:
             playback_role_id = int(settings.PLAYBACK_ROLE)
-            if hasattr(ctx.author, 'roles') and any(role.id == playback_role_id for role in ctx.author.roles):
+            if hasattr(ctx.user, 'roles') and any(role.id == playback_role_id for role in ctx.user.roles):
                 return True
         except (ValueError, AttributeError) as e:
             logger.warning(f"Invalid PLAYBACK_ROLE setting: {settings.PLAYBACK_ROLE}, Error: {e}")
@@ -80,7 +71,7 @@ async def can_control_session(ctx, audio_extension, action="control"):
     elif action in ["control", "announce"]:
         # Session owner can control/announce their own session
         if (hasattr(audio_extension, 'sessionOwner') and
-                audio_extension.sessionOwner == ctx.author.username):
+                audio_extension.sessionOwner == ctx.user.name):
             return True
 
         return False
@@ -114,7 +105,7 @@ def check_session_control(action="control"):
                 else:  # action == "control"
                     message = "You don't have permission to control this session."
 
-                await ctx.send(message, ephemeral=True)
+                await ctx.response.send_message(message, ephemeral=True)
                 return
 
             # Permission check passed, call the original function
@@ -195,26 +186,8 @@ async def add_progress_indicators(choices, timeout_seconds=2.5):
 
 
 def get_extension_instance(bot, name: str):
-    """
-    Safely get a loaded extension instance by name.
-    Falls back to instantiating it if only the class is stored.
-    Works for interactions.py extensions.
-    """
-    ext = None
-
-    # Preferred method (newer interactions.py)
-    if hasattr(bot, "get_ext"):
-        ext = bot.get_ext(name)
-    elif hasattr(bot, "ext"):
-        ext = bot.ext.get(name)
-
-    if not ext:
-        logger.error(f"Extension '{name}' not found in bot.")
-        return None
-
-    # If it's a class (not an instance), instantiate it
-    if isinstance(ext, type):
-        logger.warning(f"Extension '{name}' is a class, instantiating manually.")
-        ext = ext(bot)
-
-    return ext
+    """Resolve an already-loaded native Cog; never instantiate a second extension."""
+    extension = bot.get_cog(name)
+    if extension is None:
+        logger.error("Extension '%s' not found in bot.", name)
+    return extension

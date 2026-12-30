@@ -28,7 +28,7 @@ def import_audio():
 class TestAudioImport(unittest.TestCase):
     def test_import_does_not_start_services(self):
         # A separate interpreter ensures an earlier test cannot hide the import
-        # through sys.modules. Real interactions and discord imports remain.
+        # through sys.modules. Use the real discord.py package.
         env = os.environ.copy()
         env['PYTHONPATH'] = os.pathsep.join([
             os.path.abspath(os.path.dirname(__file__)),

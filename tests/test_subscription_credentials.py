@@ -66,9 +66,9 @@ class TestSubscriptionCredentials(unittest.IsolatedAsyncioTestCase):
                 patch.object(self.cog, 'getFinishedBooks', side_effect=finished_books), \
                 patch.object(httpx, 'AsyncClient', side_effect=client):
             try:
-                pending.append(asyncio.create_task(self.cog.newBookTask(self.cog)))
+                pending.append(asyncio.create_task(self.module.SubscriptionTask.newBookTask.coro(self.cog)))
                 await asyncio.wait_for(entered_new.wait(), 2)
-                pending.append(asyncio.create_task(self.cog.finishedBookTask(self.cog)))
+                pending.append(asyncio.create_task(self.module.SubscriptionTask.finishedBookTask.coro(self.cog)))
                 await asyncio.wait_for(entered_finished.wait(), 2)
                 release_new.set()
                 await asyncio.wait_for(pending[0], 2)

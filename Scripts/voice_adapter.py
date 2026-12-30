@@ -1,4 +1,5 @@
 # Scripts/voice_adapter.py
+import asyncio
 import discord
 import logging
 import threading
@@ -88,9 +89,9 @@ class VoiceAdapter:
 
         self._task(_do_disconnect())
 
-    def wait_connected(self, guild_id: int, timeout: float = 10.0) -> bool:
+    async def wait_connected(self, guild_id: int, timeout: float = 10.0) -> bool:
         ev = self.connected_events.setdefault(guild_id, threading.Event())
-        return ev.wait(timeout)
+        return await asyncio.to_thread(ev.wait, timeout)
 
     def play(self, guild_id: int, source: discord.AudioSource, on_end=None):
         callback = on_end if on_end is not None else getattr(source, "_on_end", None)
@@ -145,35 +146,3 @@ class VoiceAdapter:
                 vc.stop()
 
         self._call(_do)
-
-# ------------------------------------------------------------------
-# Compatibility shim to emulate interactions ctx.voice_state
-# ------------------------------------------------------------------
-
-class VoiceStateShim:
-    """
-    Emulates interactions ctx.voice_state API while routing through VoiceAdapter.
-    NOTE: connect/disconnect/play are intentionally NOT awaited across loops.
-    """
-
-    def __init__(self, adapter: VoiceAdapter, guild_id: int, channel):
-        self._adapter = adapter
-        self.guild_id = guild_id
-        self.channel = channel  # keep ctx.voice_state.channel working
-
-    async def play(self, source, on_end=None):
-        # keep 'await' compatibility for existing code, but do not block
-        self._adapter.play(self.guild_id, source, on_end=on_end)
-
-    def pause(self):
-        self._adapter.pause(self.guild_id)
-
-    def resume(self):
-        self._adapter.resume(self.guild_id)
-
-    def stop(self):
-        self._adapter.stop(self.guild_id)
-
-    async def disconnect(self):
-        # keep 'await' compatibility for existing code, but do not block
-        self._adapter.disconnect(self.guild_id)

@@ -152,7 +152,7 @@ class TestAudioFFmpeg(unittest.TestCase):
             server.server_close()
             self.assertFalse(thread.is_alive(), 'HTTP fixture survived cleanup')
 
-    def decode_stream(self, url):
+    def decode_stream(self, url, *, expect_success=True):
         self.extension.volume = 1.0
         source = self.extension._build_track_audio(
             {'url': url, 'startOffset': 0, 'duration': 2}, 0)
@@ -177,7 +177,14 @@ class TestAudioFFmpeg(unittest.TestCase):
             if errors:
                 raise errors[0]
             returncode = process.wait(timeout=3)
-            self.assertEqual(returncode, 0, 'Decoder exited unsuccessfully')
+            if url.startswith("https://"):
+                inputs = process.args[:process.args.index("-i")]
+                self.assertIn("-tls_verify", inputs)
+                self.assertEqual(inputs[inputs.index("-tls_verify") + 1], "1")
+            if expect_success:
+                self.assertEqual(returncode, 0, 'Decoder exited unsuccessfully')
+            else:
+                self.assertNotEqual(returncode, 0, 'Decoder accepted the rejected source')
             return b''.join(data), time.perf_counter() - started
         finally:
             source.cleanup()
@@ -192,6 +199,13 @@ class TestAudioFFmpeg(unittest.TestCase):
                 self.assertEqual(pcm, self.first * 48000 + self.second * 48000)
                 print(json.dumps({'https': encrypted, 'disconnect': False, 'pcm_bytes': len(pcm),
                                   'elapsed_seconds': elapsed, 'request_offsets': offsets}), flush=True)
+
+    def test_https_rejects_untrusted_certificate_without_custom_ca(self):
+        with self.media_server(encrypted=True) as (url, offsets, _), patch.dict(os.environ, {
+                'bookshelfCAFile': '', 'BOOKSHELF_CA_FILE': ''}):
+            pcm, _ = self.decode_stream(url, expect_success=False)
+        self.assertEqual(pcm, b'')
+        self.assertEqual(offsets, [])
 
     def test_http_and_https_resume_a_truncated_response_without_audio_loss(self):
         for encrypted in [False, True]:

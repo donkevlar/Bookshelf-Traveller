@@ -31,9 +31,7 @@ class TestFinishedNotifications(unittest.IsolatedAsyncioTestCase):
                 channel = SimpleNamespace(send=AsyncMock(return_value=message,
                     side_effect=OSError('send rejected') if failure == 'send' else None))
                 bot = SimpleNamespace(fetch_channel=AsyncMock(return_value=channel))
-                extension = object.__new__(subscription_task.SubscriptionTask)
-                extension.bot = bot
-                subscription_task.SubscriptionTask.__init__(extension, bot)
+                extension = subscription_task.SubscriptionTask(bot)
                 extension.getFinishedBooks = AsyncMock(return_value=[{
                     'libraryItemId': book_id, 'displayTitle': 'One',
                     'finishedAt': 1, 'username': 'Reader',
@@ -42,15 +40,16 @@ class TestFinishedNotifications(unittest.IsolatedAsyncioTestCase):
                     subscription_task.Embed(title='One')])
                 # Invoke the existing SDK Task normally without starting its timer.
                 with patch.object(subscription_task, 'task_db', self.db, create=True), \
-                        patch.dict(os.environ, {'bookshelfToken': 'test-token'}):
-                    await extension.finishedBookTask(extension)
+                        patch.dict(os.environ, {'bookshelfToken': 'test-token'}), \
+                        patch.object(subscription_task.c, "bookshelf_cover_bytes", AsyncMock(return_value=None)):
+                    await extension.finishedBookTask()
                     self.assertFalse(await self.db.has_message_been_sent(11, book_id, 'finished-book'))
                     self.assertFalse(await self.db.check_lock_owner('finished-book-check-execution'))
                     channel.send.side_effect = None
                     message.edit.side_effect = None
-                    await extension.finishedBookTask(extension)
+                    await extension.finishedBookTask()
                     self.assertTrue(await self.db.has_message_been_sent(11, book_id, 'finished-book'))
-                    await extension.finishedBookTask(extension)
+                    await extension.finishedBookTask()
                 self.assertEqual(channel.send.await_count, 2)
                 self.assertEqual(message.edit.await_count, 1 if failure == 'send' else 2)
                 self.assertFalse(await self.db.check_lock_owner('finished-book-check-execution'))

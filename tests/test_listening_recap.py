@@ -1,3 +1,4 @@
+import discord
 import unittest
 import os
 import sys
@@ -340,7 +341,7 @@ class TestWebUIRecapEndpoints(unittest.TestCase):
 
 class TestDefaultCommandsListeningRecap(unittest.IsolatedAsyncioTestCase):
 
-    @patch("bookshelfAPI.bookshelf_cover_image", new_callable=AsyncMock)
+    @patch("bookshelfAPI.bookshelf_cover_bytes", new_callable=AsyncMock)
     @patch("bookshelfAPI.get_custom_listening_stats", new_callable=AsyncMock)
     async def test_listening_recap_command(self, mock_get_stats, mock_cover):
         from default_commands import PrimaryCommands
@@ -356,23 +357,37 @@ class TestDefaultCommandsListeningRecap(unittest.IsolatedAsyncioTestCase):
             "topAuthors": [{"name": "Brandon Sanderson", "formattedTime": "2h 0m"}],
             "topGenres": [{"name": "Fantasy", "formattedTime": "2h 0m"}]
         }
-        mock_cover.return_value = "https://example.com/cover.jpg"
+        mock_cover.return_value = (b"cover", "image/jpeg")
 
         mock_bot = MagicMock()
         extension = PrimaryCommands(mock_bot)
 
-        mock_ctx = AsyncMock()
-        mock_ctx.author = MagicMock()
-        mock_ctx.author.accent_color = None
+        mock_ctx = MagicMock(spec=discord.Interaction)
+        mock_ctx.user = MagicMock(spec=discord.User)
+        mock_ctx.user.accent_color = None
+        mock_ctx.response = MagicMock(spec=discord.InteractionResponse)
+        mock_ctx.response.is_done.return_value = False
 
-        await extension.listening_recap(mock_ctx, days=30)
+        async def acknowledge(**kwargs):
+            mock_ctx.response.is_done.return_value = True
 
-        mock_ctx.defer.assert_called_once()
-        mock_ctx.send.assert_called_once()
-        sent_embed = mock_ctx.send.call_args.kwargs.get("embed")
+        mock_ctx.response.defer = AsyncMock(side_effect=acknowledge)
+        mock_ctx.followup = MagicMock(spec=discord.Webhook)
+        mock_ctx.followup.send = AsyncMock()
+
+        await extension.listening_recap.callback(extension, mock_ctx, days=30)
+
+        mock_ctx.response.defer.assert_awaited_once_with(ephemeral=extension.ephemeral_output)
+        mock_ctx.followup.send.assert_awaited_once()
+        payload = mock_ctx.followup.send.await_args.kwargs
+        sent_embed = payload.get("embed")
         self.assertIsNotNone(sent_embed)
         self.assertEqual(sent_embed.title, "📊 Listening Recap")
         self.assertIn("2025-01-01 to 2025-01-31", sent_embed.description)
+        mock_cover.assert_awaited_once_with("b-123")
+        self.assertEqual(len(payload["files"]), 1)
+        self.assertEqual(sent_embed.thumbnail.url, "attachment://" + payload["files"][0].filename)
+        self.assertTrue(payload["files"][0].fp.closed)
 
 
 if __name__ == "__main__":

@@ -79,7 +79,6 @@ class TestBookshelfAuthentication(unittest.IsolatedAsyncioTestCase):
             'Bearer outer-synthetic', 'Bearer fixture-token-not-a-secret',
         ])
 
-
     async def test_cancelled_token_scope_restores_default_in_the_same_task(self):
         entered = asyncio.Event()
 
@@ -104,13 +103,22 @@ class TestBookshelfAuthentication(unittest.IsolatedAsyncioTestCase):
             'Bearer cancelled-synthetic', 'Bearer fixture-token-not-a-secret',
         ])
 
-
-    async def test_cover_urls_omit_server_credentials(self):
-        for image_url in ('', 'https://covers.invalid/books/'):
-            with self.subTest(image_url=image_url), patch.object(bookshelfAPI, 'optional_image_url', image_url):
-                url = await bookshelfAPI.bookshelf_cover_image('book-id')
-                base_url = image_url.rstrip('/') or 'http://fixture.invalid'
-                self.assertEqual(url, f'{base_url}/api/items/book-id/cover')
+    async def test_cover_requests_only_authorize_the_abs_origin(self):
+        self.response_status = 404
+        for origin, expected in (
+            ("", "http://fixture.invalid/api/items/book-id/cover"),
+            ("http://fixture.invalid:8181", "http://fixture.invalid:8181/api/items/book-id/cover"),
+            ("https://covers.invalid/books/", "https://covers.invalid/books/api/items/book-id/cover"),
+        ):
+            with self.subTest(origin=origin), patch.object(bookshelfAPI, "optional_image_url", origin):
+                self.requests.clear()
+                self.assertIsNone(await bookshelfAPI.bookshelf_cover_bytes("book-id"))
+                request, = self.requests
+                self.assertEqual(str(request.url), expected)
+                if origin:
+                    self.assertNotIn("Authorization", request.headers)
+                else:
+                    self.assertEqual(request.headers["Authorization"], "Bearer fixture-token-not-a-secret")
 
     async def test_bearer_authentication_does_not_appear_in_url(self):
         response = await bookshelfAPI.bookshelf_conn('libraries', GET=True, params='limit=2')

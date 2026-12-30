@@ -1,7 +1,11 @@
 import os
 import logging
 import sqlite3
-from interactions import *
+import asyncio
+
+import discord
+from discord import app_commands
+from discord.ext import commands
 
 import bookshelfAPI as c
 from utils import ownership_check
@@ -108,208 +112,172 @@ def remove_user_db(user: str):
         return False
 
 
-class MultiUser(Extension):
-    def __init__(self, bot):
-        pass
+PLAYBACK_MESSAGE = "Cannot perform login during playback, please use the /stop command and try again."
 
-    @check(ownership_check)
-    @slash_command(name="login", description="Login into ABS", dm_permission=True)
-    async def user_login(self, ctx: SlashContext):
-        if ctx.voice_state:
-            return await ctx.send("Cannot perform login during playback, please use the /stop command and try again.",
-                                  ephemeral=True)
 
-        author_discord_id = ctx.author.id
+def playback_active(interaction):
+    return interaction.guild is not None and interaction.guild.voice_client is not None
 
-        user_login_modal = Modal(
-            ShortText(label="Username", custom_id="modal_username", placeholder="username"),
-            ShortText(label="Password", custom_id="modal_password", placeholder="password"),
-            title="User Login",
-            custom_id="user_login",
-        )
-        await ctx.send_modal(modal=user_login_modal)
 
-        modal_ctx: ModalContext = await ctx.bot.wait_for_modal(user_login_modal)
+class UserLoginModal(discord.ui.Modal, title="User Login"):
+    username = discord.ui.TextInput(label="Username", custom_id="modal_username", placeholder="username")
+    password = discord.ui.TextInput(label="Password", custom_id="modal_password", placeholder="password")
 
-        # extract the answers from the responses dictionary
-        username_response = modal_ctx.responses["modal_username"]
-        password_response = modal_ctx.responses["modal_password"]
+    def __init__(self, cog, discord_id):
+        super().__init__()
+        self.cog = cog
+        self.discord_id = discord_id
 
-        user_info = c.bookshelf_user_login(username_response, password_response)
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.discord_id or not await ownership_check(interaction):
+            await interaction.response.send_message("You don't have permission to log in.", ephemeral=True)
+            return False
+        return True
 
-        abs_token = user_info["token"]
-        abs_username = user_info["username"]
-        abs_user_type = user_info["type"]
-        admin_user = False
-
-        if abs_user_type is None or abs_username == "":
-            await modal_ctx.send("Login attempt failed! Please try again.", ephemeral=True)
+    async def on_submit(self, interaction):
+        if playback_active(interaction):
+            await interaction.response.send_message(PLAYBACK_MESSAGE, ephemeral=True)
             return
-
-        if abs_user_type == "admin" or abs_user_type == "root":
-            admin_user = True
-
-        logger.info("Attempting to find logged in user...")
-        user_result = search_user_db(int(author_discord_id), abs_username)
-        print(user_result)
-
-        if not user_result:
-            logger.info("SQLite DB search returned nothing, attempting to insert new record.")
-
-            if abs_token != "":
-                logger.info(f"Registering user into sqlite db with username: {abs_username}, "
-                            f"discord_id: {author_discord_id}")
-                insert_result = insert_data(abs_username, abs_token, author_discord_id)
-                if insert_result:
-                    await modal_ctx.send(f"Successfully logged in as {abs_username}, type: {abs_user_type}",
-                                         ephemeral=True)
-                    logger.warning(
-                        f'user {ctx.author} logged in to ABS, changing token to assigned user: {abs_username}')
-                    os.environ['bookshelfToken'] = abs_token
-
-            else:
-                await modal_ctx.send("Invalid username or password", ephemeral=True)
-
-        else:
-            logger.info("SQLite found associated token, proceeding to update ENV VARS...")
-            retrieved_token = [0][0]
-            retrieved_token = str(retrieved_token)
-
-            abs_stored_token = os.environ.get('bookshelfToken')
-
-            if retrieved_token == abs_stored_token:
-                logger.info("Option 1 executed")
-                await modal_ctx.send(content=f"login already registered, registration tied to abs user: {abs_username}",
-                                     ephemeral=True)
-
-            elif retrieved_token != abs_stored_token:
-                logger.info("Option 2 executed")
-                os.environ['bookshelfToken'] = retrieved_token
-                logger.warning(f'user {ctx.author} logged in to ABS, changing token to assigned user: {abs_username}')
-                await modal_ctx.send(content=f"Successfully logged in as {abs_username}.",
-                                     ephemeral=True)
-                if admin_user:
-                    await ctx.send("Logged in as ABS ADMIN, loading administration module! Important, you may have to "
-                                   "reload discord!", ephemeral=True)
-                    try:
-                        ctx.bot.load_extension("administration")
-                    except Exception as e:
-                        logger.warning(e)
-                else:
-                    await ctx.send("Important changing users may require reloading discord!", ephemeral=True)
-                    try:
-                        ctx.bot.unload_extension("administration")
-                    except Exception as e:
-                        logger.warning(e)
-
-            else:
-                logger.info('Option 4 executed')
-                os.environ['bookshelfToken'] = retrieved_token
-                info = search_user_db(int(author_discord_id))
-                retrieved_user = info[0][1]
-                logger.warning(f'user {ctx.author} logged in to ABS, changing token to assigned user: {retrieved_user}')
-                await modal_ctx.send(content=f"Successfully logged in as {retrieved_user}.",
-                                     ephemeral=True)
-                if admin_user:
-                    await ctx.send("Logged in as ABS ADMIN, loading administration module! Important, you may have to "
-                                   "reload discord!", ephemeral=True)
-                    try:
-                        ctx.bot.load_extension("administration")
-                    except Exception as e:
-                        logger.warning(e)
-                else:
-                    await ctx.send("Important changing users may require reloading discord!", ephemeral=True)
-                    try:
-                        ctx.bot.unload_extension("administration")
-                    except Exception as e:
-                        logger.warning(e)
-
-    @check(ownership_check)
-    @slash_command(name="select",
-                   description="log a user in via db pull")
-    @slash_option(name="user", description="Select from previously logged in users.", opt_type=OptionType.STRING,
-                  required=True, autocomplete=True)
-    async def user_select_db(self, ctx: SlashContext, user):
-        if ctx.voice_state:
-            return await ctx.send("Cannot perform login during playback, please use the /stop command and try again.",
-                                  ephemeral=True)
-
-        abs_stored_token = os.getenv('bookshelfToken')
-        user_result = search_user_db(user=user)
-
-        if user_result:
-            token = user_result[0]
-            user_info = c.bookshelf_user_login(token=token)
-            username = user_info['username']
-            user_type = user_info['type']
-            admin_user = False
-
-            if user_type == "root" or user_type == "admin":
-                admin_user = True
-
-            if token == abs_stored_token:
-                await ctx.send(content=f"user: {username} already logged in.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            info = await asyncio.to_thread(c.bookshelf_user_login, str(self.username), str(self.password))
+        except Exception:
+            await interaction.followup.send("Login attempt failed! Please try again.", ephemeral=True)
+            return
+        if not info or not info.get("type") or not info.get("username") or not info.get("token"):
+            await interaction.followup.send("Login attempt failed! Please try again.", ephemeral=True)
+            return
+        # Playback can have started while the external authorization was pending.
+        if playback_active(interaction):
+            await interaction.followup.send(PLAYBACK_MESSAGE, ephemeral=True)
+            return
+        username = info["username"]
+        row = search_user_db(self.discord_id, username)
+        if row:
+            token = str(row[0])
+            if token == os.environ.get('bookshelfToken'):
+                await interaction.followup.send(
+                    content=f"login already registered, registration tied to abs user: {username}", ephemeral=True)
                 return
-            elif username == user:
-                os.environ['bookshelfToken'] = token
-                logger.warning(f'user {ctx.author} logged in to ABS, changing token to assigned user: {username}')
-                await ctx.send(content=f'Successfully logged in as user {username}', ephemeral=True)
-                if admin_user:
-                    await ctx.send("Logged in as ABS ADMIN, loading administration module! Important, you may have to "
-                                   "reload discord!", ephemeral=True)
-                    try:
-                        ctx.bot.load_extension("administration")
-                    except Exception as e:
-                        logger.warning(e)
-                else:
-                    await ctx.send("Important changing users may require reloading discord!", ephemeral=True)
-                    try:
-                        ctx.bot.unload_extension("administration")
-                    except Exception as e:
-                        logger.warning(e)
-            else:
-                await ctx.send(content="Error occured, please try again later.", ephemeral=True)
+            message = f"Successfully logged in as {username}."
         else:
-            await ctx.send(content="Error occured, please try again later.", ephemeral=True)
+            token = info["token"]
+            if not insert_data(username, token, self.discord_id):
+                await interaction.followup.send("Login attempt failed! Please try again.", ephemeral=True)
+                return
+            message = f"Successfully logged in as {username}, type: {info['type']}"
+        os.environ['bookshelfToken'] = token
+        await interaction.followup.send(content=message, ephemeral=True)
+        await self.cog.update_administration(interaction, info["type"])
 
-    @slash_command(name="remove-user", description="Remove a user from the Bookshelf-Traveller database.")
-    @slash_option(name='user', description='Select which user to remove', autocomplete=True, required=True,
-                  opt_type=OptionType.STRING)
-    async def remove_db_user(self, ctx: SlashContext, user: str):
-        user_result = remove_user_db(user)
-        if user_result:
-            await ctx.send(f'Successfully deleted user: {user} from database!', ephemeral=True)
+
+class MultiUser(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+
+    async def update_administration(self, interaction, user_type):
+        if user_type in ("admin", "root"):
+            await interaction.followup.send(
+                "Logged in as ABS ADMIN, loading administration module! Important, you may have to reload discord!",
+                ephemeral=True)
+            if "administration" not in self.bot.extensions:
+                try:
+                    await self.bot.load_extension("administration")
+                    await self.bot.tree.sync()
+                except (commands.ExtensionError, discord.HTTPException):
+                    logger.warning("Unable to load administration module")
         else:
-            await ctx.send(f'Failed to delete user {user} from database!', ephemeral=True)
+            await interaction.followup.send("Important changing users may require reloading discord!", ephemeral=True)
+            if "administration" in self.bot.extensions:
+                try:
+                    await self.bot.unload_extension("administration")
+                    await self.bot.tree.sync()
+                except (commands.ExtensionError, discord.HTTPException):
+                    logger.warning("Unable to unload administration module")
 
-    @slash_command(name='user', description="Display the currently logged in ABS user", dm_permission=False)
-    async def user_check(self, ctx: SlashContext):
-        abs_stored_token = os.getenv('bookshelfToken')
-        discord_id = ctx.author.id
-        result = search_user_db(token=abs_stored_token)
-        if result:
-            username = result[0]
-            await ctx.send(content=f"user **{username}** is currently logged in.", ephemeral=True)
+    @app_commands.command(name="login", description="Login into ABS")
+    @app_commands.check(ownership_check)
+    async def user_login(self, interaction: discord.Interaction):
+        if playback_active(interaction):
+            await interaction.response.send_message(PLAYBACK_MESSAGE, ephemeral=True)
+            return
+        await interaction.response.send_modal(UserLoginModal(self, interaction.user.id))
+
+    @app_commands.command(name="select", description="log a user in via db pull")
+    @app_commands.describe(user="Select from previously logged in users.")
+    @app_commands.check(ownership_check)
+    async def user_select_db(self, interaction: discord.Interaction, user: str):
+        if playback_active(interaction):
+            await interaction.response.send_message(PLAYBACK_MESSAGE, ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        row = search_user_db(user=user)
+        if not row:
+            await interaction.followup.send("Error occured, please try again later.", ephemeral=True)
+            return
+        token = row[0]
+        try:
+            info = await asyncio.to_thread(c.bookshelf_user_login, token=token)
+        except Exception:
+            info = None
+        if not info or info.get('username') != user or not info.get('type'):
+            await interaction.followup.send("Error occured, please try again later.", ephemeral=True)
+            return
+        if playback_active(interaction):
+            await interaction.followup.send(PLAYBACK_MESSAGE, ephemeral=True)
+            return
+        if token == os.environ.get('bookshelfToken'):
+            await interaction.followup.send(content=f"user: {user} already logged in.", ephemeral=True)
+            return
+        os.environ['bookshelfToken'] = token
+        await interaction.followup.send(content=f'Successfully logged in as user {user}', ephemeral=True)
+        await self.update_administration(interaction, info['type'])
+
+    @app_commands.command(name="remove-user", description="Remove a user from the Bookshelf-Traveller database.")
+    @app_commands.describe(user="Select which user to remove")
+    async def remove_db_user(self, interaction: discord.Interaction, user: str):
+        if remove_user_db(user):
+            await interaction.response.send_message(f'Successfully deleted user: {user} from database!', ephemeral=True)
         else:
-            user_call = c.bookshelf_user_login(token=abs_stored_token)
-            username = user_call['username']
-            if username != '':
-                user_insert = insert_data(discord_id=discord_id, token=abs_stored_token, user=username)
-                if user_insert:
-                    await ctx.send(content=f"user **{username}** is currently logged in.", ephemeral=True)
-            else:
-                await ctx.send(content=f"Error occured, please visit logs for details and try again later.",
-                               ephemeral=True)
+            await interaction.response.send_message(f'Failed to delete user {user} from database!', ephemeral=True)
 
-    # Autocomplete Options -------------------------------------
+    @app_commands.command(name="user", description="Display the currently logged in ABS user")
+    @app_commands.guild_only()
+    async def user_check(self, interaction: discord.Interaction):
+        token = os.getenv('bookshelfToken')
+        row = search_user_db(token=token) if token else None
+        if row:
+            await interaction.response.send_message(content=f"user **{row[0]}** is currently logged in.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not token:
+            await interaction.followup.send("Error occured, please visit logs for details and try again later.", ephemeral=True)
+            return
+        try:
+            info = await asyncio.to_thread(c.bookshelf_user_login, token=token)
+        except Exception:
+            info = None
+        username = info.get('username', '') if info else ''
+        if username and insert_data(username, token, interaction.user.id):
+            await interaction.followup.send(content=f"user **{username}** is currently logged in.", ephemeral=True)
+        else:
+            await interaction.followup.send("Error occured, please visit logs for details and try again later.", ephemeral=True)
 
-    @user_select_db.autocomplete(option_name="user")
-    @remove_db_user.autocomplete(option_name="user")
-    async def user_search_autocomplete(self, ctx: AutocompleteContext):
-        choices = []
-        user_result = search_user_db()
-        if user_result:
-            for users in user_result:
-                username = users[0]
-                choices.append({'name': username, "value": username})
-        await ctx.send(choices=choices)
+    def user_choices(self, current):
+        rows = search_user_db()
+        return [app_commands.Choice(name=row[0], value=row[0])
+                for row in rows if current.casefold() in row[0].casefold()][:25]
+
+    @user_select_db.autocomplete("user")
+    async def selected_user_autocomplete(self, interaction: discord.Interaction, current: str):
+        if not await ownership_check(interaction):
+            return []
+        return self.user_choices(current)
+
+    @remove_db_user.autocomplete("user")
+    async def user_search_autocomplete(self, interaction: discord.Interaction, current: str):
+        return self.user_choices(current)
+
+
+async def setup(bot):
+    await bot.add_cog(MultiUser(bot))

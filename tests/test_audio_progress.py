@@ -28,7 +28,7 @@ class TestAudioProgress(unittest.IsolatedAsyncioTestCase):
                                        AsyncMock(return_value=(None, [], False, False))))
 
     async def tick(self):
-        await self.audio.AudioPlayBack.session_update.callback(self.player)
+        await self.audio.AudioPlayBack.session_update.coro(self.player)
 
     async def test_missing_voice_client_preserves_progress(self):
         await self.tick()

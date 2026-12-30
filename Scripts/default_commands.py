@@ -2,8 +2,10 @@ import os
 import logging
 import traceback
 
-from interactions.ext.paginators import Paginator
-from interactions import *
+import discord
+from discord import app_commands, Embed
+from discord.ext import commands
+from ui_components import PaginationView, cover_files, page_covers
 from datetime import datetime
 
 # Local file imports
@@ -19,46 +21,49 @@ logger = logging.getLogger("bot")
 EPHEMERAL_OUTPUT = settings.EPHEMERAL_OUTPUT
 
 
-# Function which holds the library options for related autocomplete
-def option_library_name():
-    def wrapper(func):
-        return slash_option(
-            name="library_name",
-            opt_type=OptionType.STRING,
-            description="Select a library",
-            required=True,
-            autocomplete=True
-        )(func)
+async def send_cover(ctx, item_id, embed, *, thumbnail=False, **kwargs):
+    if not ctx.response.is_done():
+        await ctx.response.defer(ephemeral=kwargs.get("ephemeral", False))
+    try:
+        files = await cover_files(item_id, embed, thumbnail=thumbnail)
+    except Exception:
+        logger.debug("Could not load artwork", exc_info=True)
+        files = []
+    try:
+        return await ctx.followup.send(embed=embed, files=files, **kwargs)
+    finally:
+        for file in files:
+            file.close()
+            file.fp.close()
 
-    return wrapper
 
-
-class PrimaryCommands(Extension):
+class PrimaryCommands(commands.Cog):
     def __init__(self, bot):
+        self.bot = bot
         self.ephemeral_output = settings.EPHEMERAL_OUTPUT
 
     # Slash Commands ----------------------------------------------------
     #
 
     # Pings the server
-    @check(is_bot_owner)
-    @slash_command(name="ping", description="Latency of the discord bot server to the discord central shard. Default Command.")
-    async def ping(self, ctx: SlashContext):
+    @app_commands.check(is_bot_owner)
+    @app_commands.command(name="ping", description="Latency of the discord bot server to the discord central shard. Default Command.")
+    async def ping(self, ctx: discord.Interaction):
         latency = self.bot.latency
         if not latency or latency == float("inf"):
             message = "Latency data not available yet. Please try again in a few seconds."
         else:
             message = f'Discord BOT Server Latency: {round(latency * 1000)} ms'
-        await ctx.send(message, ephemeral=True)
+        await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(message, ephemeral=True)
         logger.debug(f' Successfully sent command: ping')
 
     # Self-explanatory, pulls all a library's items
-    @slash_command(name="all-library-items",
+    @app_commands.command(name="all-library-items",
                    description=f"Get all library items from the currently signed in ABS user. Default Command.")
-    @option_library_name()
-    async def all_library_items(self, ctx: SlashContext, library_name: str):
+    @app_commands.describe(library_name="Select a library")
+    async def all_library_items(self, ctx: discord.Interaction, library_name: str):
         try:
-            await ctx.defer()
+            await ctx.response.defer(ephemeral=self.ephemeral_output)
             library_items = await c.bookshelf_all_library_items(library_name)
             print(library_items)
             formatted_info = ""
@@ -70,7 +75,9 @@ class PrimaryCommands(Extension):
                 # book_id = items['id']
                 formatted_info += f"\nTitle: {title} | Author: {author}\n"
 
-            paginator = Paginator.create_from_string(self.bot, formatted_info, timeout=120, page_size=2000)
+            pages = [Embed(description=formatted_info[index:index + 2000])
+                     for index in range(0, len(formatted_info), 2000)] or [Embed(description="No library items found.")]
+            paginator = PaginationView(pages, ctx.user.id, timeout=120)
 
             await paginator.send(ctx, ephemeral=self.ephemeral_output)
 
@@ -78,21 +85,19 @@ class PrimaryCommands(Extension):
             print(e)
             traceback.print_exc()
             logger.error(e)
-            await ctx.send("Could not complete this at the moment, please try again later.")
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Could not complete this at the moment, please try again later.")
 
     # Retrieves a specific media item and it's progress
-    @slash_command(name="media-progress",
+    @app_commands.command(name="media-progress",
                    description="Searches for the media item's progress. Default Command.")
-    @slash_option(name="book_title", description="Enter a book title", required=True, opt_type=OptionType.STRING,
-                  autocomplete=True)
-    async def search_media_progress(self, ctx: SlashContext, book_title: str):
+    @app_commands.describe(book_title="Enter a book title")
+    async def search_media_progress(self, ctx: discord.Interaction, book_title: str):
         try:
+            await ctx.response.defer(ephemeral=self.ephemeral_output)
             img_url = os.getenv('OPT_IMAGE_URL')
             bookshelf_url = os.getenv('bookshelfURL')
 
             formatted_data = await c.bookshelf_item_progress(book_title) or {}
-
-            cover_title = await c.bookshelf_cover_image(book_title) or "https://your-default-image-url.com"
 
             chapter_progress, chapter_array, bookFinished, isPodcast = await c.bookshelf_get_current_chapter(
                 book_title) or ({}, [], False, False)
@@ -115,11 +120,10 @@ class PrimaryCommands(Extension):
             embed_message = Embed(
                 title=f"{title}",
                 description=f"Fun media progress stats :)",
-                color=ctx.author.accent_color
+                color=ctx.user.accent_color
             )
             embed_message.add_field(name="Media Progress", value=media_progress, inline=False)
             embed_message.add_field(name="Media Status", value=media_status, inline=False)
-            embed_message.add_image(cover_title)
 
             # Ensure URL is set properly
             if img_url and "https" in img_url:
@@ -127,19 +131,19 @@ class PrimaryCommands(Extension):
             embed_message.url = f"{bookshelf_url}/item/{book_title}"
 
             # Send message
-            await ctx.send(embed=embed_message, ephemeral=self.ephemeral_output)
+            await send_cover(ctx, book_title, embed_message, ephemeral=self.ephemeral_output)
             logger.info(f'Successfully sent command: media-progress')
 
         except Exception as e:
-            await ctx.send(
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(
                 "Could not complete this at the moment, likely due to no progress found. Please try again later",
                 ephemeral=self.ephemeral_output)
             logger.warning(
                 f'User:{self.bot.user} (ID: {self.bot.user.id}) | Error occurred: {e} | Command Name: media-progress')
 
     # Listening Stats, currently pulls the total time listened and converts it to hours
-    @slash_command(name="listening-stats", description="Pulls the current ABS user's total listening time. Default Command")
-    async def totalTime(self, ctx: SlashContext):
+    @app_commands.command(name="listening-stats", description="Pulls the current ABS user's total listening time. Default Command")
+    async def totalTime(self, ctx: discord.Interaction):
         try:
             formatted_sessions_string, data = await c.bookshelf_listening_stats()
             total_time = round(data.get('totalTime') / 60)  # Convert to Minutes
@@ -148,27 +152,24 @@ class PrimaryCommands(Extension):
                 message = f'Total Listening Time : {total_time} Hours'
             else:
                 message = f'Total Listening Time : {total_time} Minutes'
-            await ctx.send(message, ephemeral=self.ephemeral_output)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(message, ephemeral=self.ephemeral_output)
             logger.info(f' Successfully sent command: listening-stats')
 
         except Exception as e:
-            await ctx.send("Could not get complete this at the moment, please try again later.")
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Could not get complete this at the moment, please try again later.")
             print("Error: ", e)
             logger.warning(
                 f'User:{self.bot.user} (ID: {self.bot.user.id}) | Error occurred: {e} | Command Name: listening-stats')
 
     # Dynamic listening recap with customizable days or date range
-    @slash_command(name="listening-recap",
+    @app_commands.command(name="listening-recap",
                    description="Generate a listening recap summary for a specified timeframe. Default Command.")
-    @slash_option(name="days", description="Number of days to recap (default: 30, e.g. 7, 30, 90, 365)",
-                  opt_type=OptionType.INTEGER, min_value=1, max_value=3650, required=False)
-    @slash_option(name="start_date", description="Start date (YYYY-MM-DD, optional)",
-                  opt_type=OptionType.STRING, required=False)
-    @slash_option(name="end_date", description="End date (YYYY-MM-DD, optional)",
-                  opt_type=OptionType.STRING, required=False)
-    async def listening_recap(self, ctx: SlashContext, days: int = 30, start_date: str = None, end_date: str = None):
+    @app_commands.describe(days="Number of days to recap (default: 30, e.g. 7, 30, 90, 365)",
+                           start_date="Start date (YYYY-MM-DD, optional)",
+                           end_date="End date (YYYY-MM-DD, optional)")
+    async def listening_recap(self, ctx: discord.Interaction, days: app_commands.Range[int, 1, 3650] = 30, start_date: str = None, end_date: str = None):
         try:
-            await ctx.defer(ephemeral=self.ephemeral_output)
+            await ctx.response.defer(ephemeral=self.ephemeral_output)
 
             now = datetime.now()
             start_ms = None
@@ -179,7 +180,7 @@ class PrimaryCommands(Extension):
                     dt_start = datetime.strptime(start_date.strip(), "%Y-%m-%d")
                     start_ms = int(dt_start.timestamp() * 1000)
                 except Exception:
-                    await ctx.send("Invalid start_date format. Please use YYYY-MM-DD.", ephemeral=True)
+                    await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Invalid start_date format. Please use YYYY-MM-DD.", ephemeral=True)
                     return
 
             if end_date:
@@ -187,7 +188,7 @@ class PrimaryCommands(Extension):
                     dt_end = datetime.strptime(end_date.strip(), "%Y-%m-%d").replace(hour=23, minute=59, second=59, microsecond=999000)
                     end_ms = int(dt_end.timestamp() * 1000)
                 except Exception:
-                    await ctx.send("Invalid end_date format. Please use YYYY-MM-DD.", ephemeral=True)
+                    await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Invalid end_date format. Please use YYYY-MM-DD.", ephemeral=True)
                     return
 
             if not start_ms:
@@ -202,7 +203,7 @@ class PrimaryCommands(Extension):
             end_str = timeframe_info.get("endDate", end_date or "Now")
             time_formatted = stats.get("timeFormatted", {}).get("display", "0m")
 
-            embed_color = getattr(ctx.author, "accent_color", None) or FlatUIColors.TURQUOISE
+            embed_color = getattr(ctx.user, "accent_color", None) or 0x1ABC9C
             embed_message = Embed(
                 title="📊 Listening Recap",
                 description=f"Listening Summary ({start_str} to {end_str})",
@@ -249,30 +250,25 @@ class PrimaryCommands(Extension):
                     inline=True
                 )
 
-            # Add cover thumbnail for top book if available
-            if top_book_id and top_book_id != "unknown":
-                try:
-                    cover_url = await c.bookshelf_cover_image(top_book_id)
-                    if cover_url:
-                        embed_message.set_thumbnail(url=cover_url)
-                except Exception as e:
-                    logger.debug(f"Could not load thumbnail for recap top book: {e}")
-
             footer_text = getattr(settings, "bookshelf_traveller_footer", "Powered by Bookshelf Traveller 🕮")
-            embed_message.footer = f"{footer_text} | Listening Recap"
+            embed_message.set_footer(text=f"{footer_text} | Listening Recap")
 
-            await ctx.send(embed=embed_message, ephemeral=self.ephemeral_output)
+            if top_book_id and top_book_id != "unknown":
+                await send_cover(ctx, top_book_id, embed_message, thumbnail=True,
+                                 ephemeral=self.ephemeral_output)
+            else:
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(embed=embed_message, ephemeral=self.ephemeral_output)
             logger.info("Successfully sent command: listening-recap")
 
         except Exception as e:
             logger.error(f"Error in listening_recap command: {e}")
-            await ctx.send("Could not generate listening recap at this time. Please try again later.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Could not generate listening recap at this time. Please try again later.", ephemeral=True)
 
     # Display a formatted list (embedded) of current libraries
-    @check(ownership_check)
-    @slash_command(name="all-libraries",
+    @app_commands.check(ownership_check)
+    @app_commands.command(name="all-libraries",
                    description="Display all current libraries. Default Command")
-    async def show_all_libraries(self, ctx: SlashContext):
+    async def show_all_libraries(self, ctx: discord.Interaction):
         try:
             # Get Library Data from API
             library_data = await c.bookshelf_libraries()
@@ -282,7 +278,7 @@ class PrimaryCommands(Extension):
             embed_message = Embed(
                 title="All Libraries",
                 description="This will display all of the current libraries in your audiobookshelf server.",
-                color=ctx.author.accent_color
+                color=ctx.user.accent_color
             )
 
             # Iterate over each key-value pair in the dictionary
@@ -291,22 +287,22 @@ class PrimaryCommands(Extension):
 
             embed_message.add_field(name=f"Libraries", value=formatted_data, inline=False)
 
-            await ctx.send(embed=embed_message, ephemeral=self.ephemeral_output)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(embed=embed_message, ephemeral=self.ephemeral_output)
             logger.info(f' Successfully sent command: recent-sessions')
 
         except Exception as e:
-            await ctx.send("Could not complete this at the moment, please try again later.")
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Could not complete this at the moment, please try again later.")
             logger.warning(
                 f'User:{self.bot.user} (ID: {self.bot.user.id}) | Error occured: {e} | Command Name: all-libraries')
             print("Error: ", e)
 
     # List the recent sessions, limited to 10 with API. Will merge if books are the same.
-    @check(ownership_check)
-    @slash_command(name="recent-sessions",
+    @app_commands.check(ownership_check)
+    @app_commands.command(name="recent-sessions",
                    description="Display up to 10 recent sessions from the current logged in ABS user. Default Command")
-    async def show_recent_sessions(self, ctx: SlashContext):
+    async def show_recent_sessions(self, ctx: discord.Interaction):
         try:
-            await ctx.defer(ephemeral=self.ephemeral_output)
+            await ctx.response.defer(ephemeral=self.ephemeral_output)
             formatted_sessions_string, data = await c.bookshelf_listening_stats()
 
             img_url = os.getenv('OPT_IMAGE_URL')
@@ -316,6 +312,7 @@ class PrimaryCommands(Extension):
             sessions_list = formatted_sessions_string.split('\n\n')
             count = 0
             embeds = []
+            item_ids = []
             # Add each session as a separate field in the embed
             for session_info in sessions_list:
                 count = count + 1
@@ -329,14 +326,11 @@ class PrimaryCommands(Extension):
                 play_count = session_lines[4].split(': ')[1]
                 aggregate_time = session_lines[5].split(': ')[1]
 
-                cover_link = await c.bookshelf_cover_image(library_ID)
-                logger.debug("Fetched cover for library item %s", library_ID)
-
                 # Create Embed Message
                 embed_message = Embed(
                     title=f"Session {count} | {display_title}",
                     description=f"Recent Session Info",
-                    color=ctx.author.accent_color
+                    color=ctx.user.accent_color
                 )
 
                 # Use display title as the name for the field
@@ -347,30 +341,30 @@ class PrimaryCommands(Extension):
                                         inline=False)
                 # embed_message.add_field(name='Library Item ID', value=library_ID, inline=False)
                 # Set HTTPS URL if present
-                embed_message.add_image(cover_link)
-                if "https" in img_url:
+                if img_url and "https" in img_url:
                     bookshelf_url = img_url
                 embed_message.url = f"{bookshelf_url}/item/{library_ID}"
 
                 embeds.append(embed_message)
+                item_ids.append(library_ID)
 
-            paginator = Paginator.create_from_embeds(self.bot, *embeds, timeout=120)
+            paginator = PaginationView(embeds, ctx.user.id, timeout=120,
+                                       files_for_page=page_covers(item_ids))
             await paginator.send(ctx, ephemeral=self.ephemeral_output)
 
             logger.info(f' Successfully sent command: recent-sessions')
 
         except Exception as e:
-            await ctx.send("Could not complete this at the moment, please try again later.")
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Could not complete this at the moment, please try again later.")
             logger.warning(
                 f'User:{self.bot.user} (ID: {self.bot.user.id}) | Error occurred: {e} | Command Name: recent-sessions')
             print("Error: ", e)
 
-    @slash_command(name="recently-added", description="Display the most recently added media items. Default Command.")
-    @slash_option(name="count", description="Number of items to display (1-20, default: 10)", 
-                 opt_type=OptionType.INTEGER, min_value=1, max_value=20)
-    async def recently_added(self, ctx: SlashContext, count=10):
+    @app_commands.command(name="recently-added", description="Display the most recently added media items. Default Command.")
+    @app_commands.describe(count="Number of items to display (1-20, default: 10)")
+    async def recently_added(self, ctx: discord.Interaction, count: app_commands.Range[int, 1, 20] = 10):
         try:
-            await ctx.defer(ephemeral=self.ephemeral_output)
+            await ctx.response.defer(ephemeral=self.ephemeral_output)
         
             libraries = await c.bookshelf_libraries()
             all_items = []
@@ -385,7 +379,7 @@ class PrimaryCommands(Extension):
             items_sorted = sorted(all_items, key=lambda x: x.get('addedTime', 0), reverse=True)[:count]
         
             if not items_sorted:
-                await ctx.send("No recently added items found.", ephemeral=self.ephemeral_output)
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("No recently added items found.", ephemeral=self.ephemeral_output)
                 return
         
             # Create embeds for each item
@@ -407,23 +401,18 @@ class PrimaryCommands(Extension):
                 else:
                     formatted_date = 'Unknown Date'
             
-                # Get cover image
-                cover_link = await c.bookshelf_cover_image(item_id)
             
                 # Create embed
                 embed_message = Embed(
                     title=f"{index}. {title}",
                     description=f"Recently added to your library",
-                    color=ctx.author.accent_color
+                    color=ctx.user.accent_color
                 )
             
                 embed_message.add_field(name="Author", value=author, inline=True)
                 embed_message.add_field(name="Added", value=formatted_date, inline=True)
                 embed_message.add_field(name="Media Type", value=media_type.title(), inline=True)
             
-                # Add cover image if available
-                if cover_link:
-                    embed_message.add_image(cover_link)
             
                 # Set proper URL
                 if img_url and "https" in img_url:
@@ -431,29 +420,29 @@ class PrimaryCommands(Extension):
                 embed_message.url = f"{bookshelf_url}/item/{item_id}"
             
                 # Add footer
-                embed_message.footer = f"{settings.bookshelf_traveller_footer} | Recently Added"
+                embed_message.set_footer(text=f"{settings.bookshelf_traveller_footer} | Recently Added")
             
                 embeds.append(embed_message)
         
             # Send embeds using paginator if multiple
             if len(embeds) > 1:
-                paginator = Paginator.create_from_embeds(self.bot, *embeds, timeout=120)
+                paginator = PaginationView(embeds, ctx.user.id, timeout=120,
+                                           files_for_page=page_covers([item.get('id') for item in items_sorted]))
                 await paginator.send(ctx, ephemeral=self.ephemeral_output)
             else:
-                await ctx.send(embed=embeds[0], ephemeral=self.ephemeral_output)
+                await send_cover(ctx, items_sorted[0].get('id'), embeds[0], ephemeral=self.ephemeral_output)
             
             logger.info('Successfully sent command: recently-added')
         
         except Exception as e:
-            await ctx.send("Could not complete this at the moment, please try again later.", 
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Could not complete this at the moment, please try again later.",
                           ephemeral=self.ephemeral_output)
             logger.warning(
                 f'User:{ctx.user} (ID: {ctx.user.id}) | Error occurred: {e} | Command Name: recently-added')
 
     # Callback method for discover slash command
-    async def callback_interaction_discover(self, interaction: InteractionContext):
-        # Callback the current page's attributes from the embed
-        current_embed = interaction.message.embeds[0]
+    async def callback_interaction_discover(self, interaction: discord.Interaction, current_embed: Embed):
+        # The shared view supplies the page actually displayed to this user.
         itemID = current_embed.url.rsplit("/", 1)[-1]
         bookName = current_embed.title
         logger.info(f"Title: {bookName}, itemID: {itemID}")
@@ -465,16 +454,13 @@ class PrimaryCommands(Extension):
             await playback._play_audio_core(interaction, book=itemID) # NOQA
         else:
             logger.error("Failed to retrieve AudioPlayBack extension.")
-            await interaction.send("Failed to play selected book, please try again later.")
+            await (interaction.followup.send if interaction.response.is_done() else interaction.response.send_message)("Failed to play selected book, please try again later.")
 
-    @slash_command(name="discover", description="Discover 10 random books from your library")
-    @slash_option(name="library", description="Select a specific library (optional)", 
-                 opt_type=OptionType.STRING, autocomplete=True, required=False)
-    @slash_option(name="genre", description="Filter by genre (optional)", 
-                 opt_type=OptionType.STRING, required=False)
-    async def discover_books(self, ctx: SlashContext, library=None, genre=None):
+    @app_commands.command(name="discover", description="Discover 10 random books from your library")
+    @app_commands.describe(library="Select a specific library (optional)", genre="Filter by genre (optional)")
+    async def discover_books(self, ctx: discord.Interaction, library: str = None, genre: str = None):
         try:
-            await ctx.defer(ephemeral=self.ephemeral_output)
+            await ctx.response.defer(ephemeral=self.ephemeral_output)
         
             # Get all books from specified library or all libraries
             all_books = []
@@ -488,7 +474,7 @@ class PrimaryCommands(Extension):
                     books = await c.bookshelf_all_library_items(library)
                     all_books.extend(books)
                 else:
-                    await ctx.send("Invalid library selected.", ephemeral=True)
+                    await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Invalid library selected.", ephemeral=True)
                     return
             else:
                 # Get books from all libraries
@@ -497,7 +483,7 @@ class PrimaryCommands(Extension):
                     all_books.extend(books)
         
             if not all_books:
-                await ctx.send("No books found in your library.", ephemeral=True)
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("No books found in your library.", ephemeral=True)
                 return
         
             # Filter by genre if specified
@@ -514,7 +500,7 @@ class PrimaryCommands(Extension):
                 all_books = filtered_books
             
                 if not all_books:
-                    await ctx.send(f"No books found with genre '{genre}'.", ephemeral=True)
+                    await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(f"No books found with genre '{genre}'.", ephemeral=True)
                     return
         
             # Randomly select up to 10 books
@@ -552,8 +538,6 @@ class PrimaryCommands(Extension):
                     else:
                         duration = "Unknown"
                 
-                    # Get cover image
-                    cover_link = await c.bookshelf_cover_image(book_id)
                 
                     # Create embed
                     embed_message = Embed(
@@ -588,9 +572,6 @@ class PrimaryCommands(Extension):
                             inline=False
                         )
                 
-                    # Add cover image
-                    if cover_link:
-                        embed_message.add_image(cover_link)
                 
                     # Set proper URL
                     if img_url and "https" in img_url:
@@ -600,7 +581,7 @@ class PrimaryCommands(Extension):
                     # TODO Add a play button to the discover embed
                 
                     # Add footer
-                    embed_message.footer = f"{settings.bookshelf_traveller_footer} | Random Discovery"
+                    embed_message.set_footer(text=f"{settings.bookshelf_traveller_footer} | Random Discovery")
                 
                     embeds.append(embed_message)
                 
@@ -612,30 +593,27 @@ class PrimaryCommands(Extension):
                         description=f"by {author}",
                         color=0x3498db
                     )
+                    embed_message.url = f"{bookshelf_url}/item/{book_id}"
                     embeds.append(embed_message)
         
             # Send results
             if len(embeds) == 1:
                 filter_text = f" from {library}" if library else ""
                 genre_text = f" in genre '{genre}'" if genre else ""
-                await ctx.send(
+                await send_cover(ctx, random_books[0].get('id'), embeds[0],
                     content=f"🎲 **Random Discovery**{filter_text}{genre_text}:",
-                    embed=embeds[0], 
                     ephemeral=self.ephemeral_output
                 )
             else:
-                from interactions.ext.paginators import Paginator
-
-                paginator = Paginator.create_from_embeds(self.bot, *embeds, timeout=300)
-                paginator.show_callback_button = True
-                paginator.callback_button_emoji = PartialEmoji(name='▶️')
-                paginator.callback = self.callback_interaction_discover
+                paginator = PaginationView(embeds, ctx.user.id, timeout=300,
+                                           files_for_page=page_covers([book.get('id') for book in random_books]),
+                                           action=self.callback_interaction_discover, action_emoji="▶️")
 
                 filter_text = f" from {library}" if library else ""
                 genre_text = f" in genre '{genre}'" if genre else ""
             
                 # Add intro message to paginator
-                await ctx.send(
+                await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(
                     content=f"🎲 **{len(embeds)} Random Books Discovered**{filter_text}{genre_text}:",
                     ephemeral=self.ephemeral_output
                 )
@@ -645,27 +623,30 @@ class PrimaryCommands(Extension):
         
         except Exception as e:
             logger.error(f"Error in discover command: {e}")
-            await ctx.send("Could not discover books at this time. Please try again later.", 
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Could not discover books at this time. Please try again later.",
                           ephemeral=True)
 
     @discover_books.autocomplete("library")
-    async def discover_library_autocomplete(self, ctx: AutocompleteContext):
+    async def discover_library_autocomplete(self, ctx: discord.Interaction, current: str):
         try:
             library_data = await c.bookshelf_libraries()
             choices = []
         
             for name, (library_id, audiobooks_only) in library_data.items():
-                choices.append({"name": name, "value": library_id})
+                if current.casefold() in name.casefold():
+                    choices.append({"name": name, "value": library_id})
         
-            await ctx.send(choices=choices)
+            return [app_commands.Choice(name=str(choice["name"])[:100], value=str(choice["value"]))
+                    for choice in choices[:25]]
         except Exception as e:
             logger.error(f"Error in library autocomplete: {e}")
-            await ctx.send(choices=[])
+            return []
 
-    @slash_command(name="search-book", description="Search for a book in your libraries. Default Command.")
-    @slash_option(name="book", description="Book Title", autocomplete=True, required=True, opt_type=OptionType.STRING)
-    async def search_book(self, ctx: SlashContext, book):
+    @app_commands.command(name="search-book", description="Search for a book in your libraries. Default Command.")
+    @app_commands.describe(book="Book Title")
+    async def search_book(self, ctx: discord.Interaction, book: str):
         try:
+            await ctx.response.defer(ephemeral=self.ephemeral_output)
             book_details = await c.bookshelf_get_item_details(book)
 
             title = book_details.get('title', 'Unknown Title')
@@ -708,12 +689,10 @@ class PrimaryCommands(Extension):
             else:
                 duration = "Unknown Duration"
 
-            cover = await c.bookshelf_cover_image(book)
-
             embed_message = Embed(
                 title=title,
                 description=series if series else "Author: " + author,
-                color=ctx.author.accent_color
+                color=ctx.user.accent_color
             )
 
             # Only add series field if series exists and we have a description
@@ -748,21 +727,18 @@ class PrimaryCommands(Extension):
             if add_parts:
                 embed_message.add_field(name="Additional Information", value="\n".join(add_parts), inline=False)
         
-            if cover:
-                embed_message.add_image(cover)
-
-            await ctx.send(content=f"Book details for **{title}**", ephemeral=self.ephemeral_output, embed=embed_message)
+            await send_cover(ctx, book, embed_message, content=f"Book details for **{title}**", ephemeral=self.ephemeral_output)
 
         except Exception as e:
             logger.error(f"Error in search_book command: {e}")
-            await ctx.send("Could not retrieve book details. Please try again later.", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)("Could not retrieve book details. Please try again later.", ephemeral=True)
 
-    @check(ownership_check)
-    @slash_command(name="setup-default-commands", description="Override optional command arguments. Note only affects default commands.")
-    @slash_option(name="ephemeral_output", description="force enable/disable ephemeral output for all default commands.", opt_type=OptionType.BOOLEAN)
-    async def setup_default_commands(self, ctx: SlashContext, ephemeral_output=None):
+    @app_commands.check(ownership_check)
+    @app_commands.command(name="setup-default-commands", description="Override optional command arguments. Note only affects default commands.")
+    @app_commands.describe(ephemeral_output="force enable/disable ephemeral output for all default commands.")
+    async def setup_default_commands(self, ctx: discord.Interaction, ephemeral_output: bool = None):
         if ephemeral_output is None:
-            await ctx.send(f"Ephemeral output currently set to **{self.ephemeral_output}**", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(f"Ephemeral output currently set to **{self.ephemeral_output}**", ephemeral=True)
             return
         if ephemeral_output and not self.ephemeral_output:
             self.ephemeral_output = True
@@ -777,32 +753,32 @@ class PrimaryCommands(Extension):
 
         if success:
             result = f"Set ephemeral output to **{self.ephemeral_output}**"
-            await ctx.send(f"Operation successful! {result}")
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(f"Operation successful! {result}")
         else:
-            await ctx.send(f"Operation failed, output was already set to {ephemeral_output}", ephemeral=True)
+            await (ctx.followup.send if ctx.response.is_done() else ctx.response.send_message)(f"Operation failed, output was already set to {ephemeral_output}", ephemeral=True)
 
     # Autocomplete ----------------------------------------------------------------
 
     # Another Library Name autocomplete
     @all_library_items.autocomplete("library_name")
-    async def autocomplete_all_library_items(self, ctx: AutocompleteContext):
+    async def autocomplete_all_library_items(self, ctx: discord.Interaction, current: str):
         library_data = await c.bookshelf_libraries()
         choices = []
 
         for name, (library_id, audiobooks_only) in library_data.items():
-            choices.append({"name": name, "value": library_id})
+            if current.casefold() in name.casefold():
+                choices.append({"name": name, "value": library_id})
 
         print(choices)
-        if choices:
-            await ctx.send(choices=choices)
+        return [app_commands.Choice(name=str(choice["name"])[:100], value=str(choice["value"]))
+                    for choice in choices[:25]]
 
     # Autocomplete function, looks for the book title
     @search_media_progress.autocomplete("book_title")
     @search_book.autocomplete("book")
-    async def search_media_auto_complete(self, ctx: AutocompleteContext):
-        user_input = ctx.input_text
+    async def search_media_auto_complete(self, ctx: discord.Interaction, current: str):
+        user_input = current
         choices = []
-        print(user_input)
         if user_input == "":
             try:
                 formatted_sessions_string, data = await c.bookshelf_listening_stats()
@@ -849,11 +825,13 @@ class PrimaryCommands(Extension):
                 if timed_out:
                     logger.warning("Autocomplete progress check timed out for recent sessions")
 
-                await ctx.send(choices=choices)
+                return [app_commands.Choice(name=str(choice["name"])[:100], value=str(choice["value"]))
+                    for choice in choices[:25]]
 
             except Exception as e:
-                await ctx.send(choices=choices)
                 logger.error(f"Error occured while loading autocomplete: {e}")
+                return [app_commands.Choice(name=str(choice["name"])[:100], value=str(choice["value"]))
+                    for choice in choices[:25]]
 
         else:
             try:
@@ -880,9 +858,14 @@ class PrimaryCommands(Extension):
                 if timed_out:
                     logger.warning("Autocomplete progress check timed out for search results")
 
-                await ctx.send(choices=choices)
+                return [app_commands.Choice(name=str(choice["name"])[:100], value=str(choice["value"]))
+                    for choice in choices[:25]]
 
-            except Exception as e:  # NOQA
-                await ctx.send(choices=choices)
-                logger.error(e)
-                traceback.print_exc()
+            except Exception as e:
+                logger.error("Title autocomplete failed: %s", type(e).__name__)
+                return [app_commands.Choice(name=str(choice["name"])[:100], value=str(choice["value"]))
+                    for choice in choices[:25]]
+
+
+async def setup(bot):
+    await bot.add_cog(PrimaryCommands(bot))
